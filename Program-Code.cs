@@ -33,9 +33,10 @@
 //    - Do not embed unicode glyphs/emojis in strings; use clean bracketed tags
 //      (e.g., [WI-FI / RADIUS], [SHARED PC SESSION], [CREDENTIAL MANAGER]).
 // 3. COMPILATION COMMAND:
-//    csc.exe /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper.exe
-//    Program-Code.cs /reference:System.dll,System.Core.dll,System.DirectoryServices.dll,
-//    System.DirectoryServices.AccountManagement.dll,System.Windows.Forms.dll,System.Drawing.dll
+//    csc.exe /target:winexe /platform:anycpu /optimize+ /win32manifest:app.manifest
+//    /out:AccountLockoutHelper.exe Program-Code.cs /reference:System.dll,System.Core.dll,
+//    System.DirectoryServices.dll,System.DirectoryServices.AccountManagement.dll,
+//    System.Windows.Forms.dll,System.Drawing.dll
 // =============================================================================
 
 using System;
@@ -47,28 +48,30 @@ using System.DirectoryServices;
 using System.DirectoryServices.AccountManagement;
 using System.DirectoryServices.ActiveDirectory;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Account Lockout Helper (Domain-Joined Edition)")]
-[assembly: AssemblyDescription("Active Directory Account Lockout Diagnostic Tool (Domain-Joined Zero-EDR Edition)")]
+[assembly: AssemblyTitle("Account Lockout Helper")]
+[assembly: AssemblyDescription("Active Directory Account Lockout Diagnostic Tool")]
 [assembly: AssemblyConfiguration("")]
-[assembly: AssemblyCompany("Account Lockout Helper Contributors")]
+[assembly: AssemblyCompany("AD Account Lockout Helper Project")]
 [assembly: AssemblyProduct("Account Lockout Helper")]
-[assembly: AssemblyCopyright("Copyright (C) 2026")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 The Domain Lockout Helper Project Contributors")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: ComVisible(false)]
 
 namespace DomainLockoutHelper
 {
@@ -77,10 +80,35 @@ namespace DomainLockoutHelper
         [STAThread]
         public static void Main()
         {
+            CleanupStaleUpdateFiles();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
         }
+
+        private static void CleanupStaleUpdateFiles()
+        {
+            try
+            {
+                string exePath = Application.ExecutablePath;
+                if (string.IsNullOrEmpty(exePath)) return;
+                string oldPath = exePath + ".old";
+                string tmpPath = exePath + ".update.tmp";
+                if (File.Exists(oldPath)) { try { File.Delete(oldPath); } catch { } }
+                if (File.Exists(tmpPath)) { try { File.Delete(tmpPath); } catch { } }
+            }
+            catch { }
+        }
+    }
+
+    public class DomainPolicyInfo
+    {
+        public int? LockoutThreshold { get; set; }
+        public string LockoutDurationText { get; set; }
+        public string ObservationWindowText { get; set; }
+        public string MaxPasswordAgeText { get; set; }
+        public int? MinPasswordLength { get; set; }
+        public string SourceDC { get; set; }
     }
 
 
@@ -97,6 +125,7 @@ namespace DomainLockoutHelper
         public int BadPasswordCount { get; set; }
         public DateTime? LastBadPasswordAttempt { get; set; }
         public DateTime? PasswordLastSet { get; set; }
+        public DateTime? PasswordExpires { get; set; }
         public DateTime? LastLogonTimestamp { get; set; }
         public DateTime? AccountExpires { get; set; }
         public bool PasswordNeverExpires { get; set; }
@@ -154,7 +183,8 @@ namespace DomainLockoutHelper
         public override string ToString()
         {
             string timeStr = LatestEvent.HasValue ? LatestEvent.Value.ToString("yyyy-MM-dd HH:mm:ss") : "No timestamp";
-            bool isIp = System.Text.RegularExpressions.Regex.IsMatch(ComputerName, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$");
+            IPAddress parsedIp;
+            bool isIp = IPAddress.TryParse(ComputerName, out parsedIp);
             if (isIp)
             {
                 string hostDisplay = "(resolving...)";
@@ -173,10 +203,7 @@ namespace DomainLockoutHelper
             }
             else
             {
-                string ipSuffix = (AssociatedIPs != null && AssociatedIPs.Count > 0)
-                    ? string.Format(" ({0})", string.Join(", ", AssociatedIPs.ToArray()))
-                    : "";
-                return string.Format("{0}{1}   |   {2} event(s)   |   Latest: {3}", ComputerName, ipSuffix, EventCount, timeStr);
+                return string.Format("{0}   |   {1} event(s)   |   Latest: {2}", ComputerName, EventCount, timeStr);
             }
         }
     }
@@ -192,369 +219,49 @@ namespace DomainLockoutHelper
         public bool IsTargetUser { get; set; }
     }
 
-    // -----------------------------------------------------------------
-    // SHARED DOMAIN-JOIN HELPER, VALIDATORS & GITHUB RELEASE CHECKER
-    // Zero credential storage, zero DPAPI/crypto, zero network NIC scans.
-    // -----------------------------------------------------------------
-    public class GitHubReleaseCheckResult
-    {
-        public bool Success { get; set; }
-        public bool IsNewer { get; set; }
-        public string Repository { get; set; }
-        public string LatestVersion { get; set; }
-        public string ReleaseName { get; set; }
-        public string ChangelogText { get; set; }
-        public string ExeDownloadUrl { get; set; }
-        public string Error { get; set; }
-    }
-
-    public static class AppDomainHelper
-    {
-        public static string AppDataRoot
-        {
-            get
-            {
-                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                return Path.Combine(local, "AccountLockoutHelper");
-            }
-        }
-
-        public static string GetJoinedComputerDomainSafe()
-        {
-            try
-            {
-                Domain compDom = Domain.GetComputerDomain();
-                if (compDom != null && !string.IsNullOrEmpty(compDom.Name))
-                    return compDom.Name.Trim();
-            }
-            catch { }
-
-            try
-            {
-                string envDom = Environment.GetEnvironmentVariable("USERDNSDOMAIN");
-                if (!string.IsNullOrEmpty(envDom)) return envDom.Trim();
-            }
-            catch { }
-
-            try
-            {
-                string userDom = Environment.UserDomainName;
-                string machine = Environment.MachineName;
-                if (!string.IsNullOrEmpty(userDom) && !string.Equals(userDom.Trim(), machine, StringComparison.OrdinalIgnoreCase))
-                {
-                    return userDom.Trim();
-                }
-            }
-            catch { }
-
-            return "";
-        }
-
-        // -----------------------------------------------------------------
-        // INPUT VALIDATION, ESCAPING & SAFE PARALLEL HELPERS
-        // -----------------------------------------------------------------
-        public static string EscapeLdapFilterValue(string value)
-        {
-            if (string.IsNullOrEmpty(value)) return "";
-            StringBuilder sb = new StringBuilder(value.Length);
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                switch (c)
-                {
-                    case '\\': sb.Append("\\5c"); break;
-                    case '*': sb.Append("\\2a"); break;
-                    case '(': sb.Append("\\28"); break;
-                    case ')': sb.Append("\\29"); break;
-                    case '\0': sb.Append("\\00"); break;
-                    default: sb.Append(c); break;
-                }
-            }
-            return sb.ToString();
-        }
-
-        public static string SanitizeXPathValue(string value)
-        {
-            if (string.IsNullOrEmpty(value)) return "";
-            StringBuilder sb = new StringBuilder(value.Length);
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                if (c == '\'' || c == '"' || c == '[' || c == ']' || c < ' ') continue;
-                sb.Append(c);
-            }
-            return sb.ToString();
-        }
-
-        public static bool IsValidRemoteTarget(string target)
-        {
-            if (string.IsNullOrEmpty(target)) return false;
-            string t = target.Trim();
-            if (t.Length == 0 || t.Length > 255) return false;
-            if (t.StartsWith("-") || t.StartsWith("/")) return false;
-            return Regex.IsMatch(t, @"^[a-zA-Z0-9.\-_]+$");
-        }
-
-        public static bool IsValidSessionId(string sessionId)
-        {
-            if (string.IsNullOrEmpty(sessionId)) return false;
-            return Regex.IsMatch(sessionId.Trim(), @"^\d+$");
-        }
-
-        public static bool IsValidGitHubRepoSlug(string repo)
-        {
-            if (string.IsNullOrEmpty(repo)) return false;
-            return Regex.IsMatch(repo.Trim(), @"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$");
-        }
-
-        public static bool IsAllowedGitHubUrl(string url)
-        {
-            if (string.IsNullOrEmpty(url)) return false;
-            Uri uri;
-            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri)) return false;
-            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
-            string host = (uri.Host ?? "").ToLowerInvariant();
-            return host == "github.com" ||
-                   host == "api.github.com" ||
-                   host == "raw.githubusercontent.com" ||
-                   host == "objects.githubusercontent.com" ||
-                   host == "release-assets.githubusercontent.com";
-        }
-
-        public static void RunBoundedParallel<T>(IList<T> items, int maxConcurrency, Action<T> workerAction)
-        {
-            if (items == null || items.Count == 0 || workerAction == null) return;
-            if (items.Count == 1 || maxConcurrency <= 1)
-            {
-                for (int i = 0; i < items.Count; i++)
-                {
-                    workerAction(items[i]);
-                }
-                return;
-            }
-
-            int nextIdx = -1;
-            int workerCount = Math.Min(maxConcurrency, items.Count);
-            int remaining = workerCount;
-            using (ManualResetEvent doneEvt = new ManualResetEvent(false))
-            {
-                for (int w = 0; w < workerCount; w++)
-                {
-                    ThreadPool.QueueUserWorkItem(delegate
-                    {
-                        try
-                        {
-                            while (true)
-                            {
-                                int idx = Interlocked.Increment(ref nextIdx);
-                                if (idx >= items.Count) break;
-                                workerAction(items[idx]);
-                            }
-                        }
-                        finally
-                        {
-                            if (Interlocked.Decrement(ref remaining) == 0)
-                            {
-                                doneEvt.Set();
-                            }
-                        }
-                    });
-                }
-                doneEvt.WaitOne();
-            }
-        }
-
-        // -----------------------------------------------------------------
-        // SHARED GITHUB RELEASE & VERSION CHECKER
-        // -----------------------------------------------------------------
-        public static int CompareVersions(string v1, string v2)
-        {
-            try
-            {
-                string c1 = Regex.Replace(v1 ?? "0", @"[^\d\.]", "").Trim();
-                string c2 = Regex.Replace(v2 ?? "0", @"[^\d\.]", "").Trim();
-                Version ver1 = new Version(c1);
-                Version ver2 = new Version(c2);
-                return ver1.CompareTo(ver2);
-            }
-            catch
-            {
-                return string.Compare(v1, v2, StringComparison.OrdinalIgnoreCase);
-            }
-        }
-
-        public static GitHubReleaseCheckResult QueryGitHubLatestRelease(string repoInput, string currentVersion, bool includeChangelog)
-        {
-            GitHubReleaseCheckResult res = new GitHubReleaseCheckResult();
-            string trimmedRepo = string.IsNullOrEmpty(repoInput) ? "mkstewart88/AD-AccountLockoutHelper" : repoInput.Trim();
-            if (!IsValidGitHubRepoSlug(trimmedRepo))
-            {
-                res.Repository = trimmedRepo;
-                res.Error = "Invalid GitHub repository format. Use owner/repo (letters, numbers, '-', '_', '.').";
-                return res;
-            }
-            string repo = trimmedRepo;
-            res.Repository = repo;
-
-            try
-            {
-                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls; } catch { }
-
-                List<string> candidateRepos = new List<string>();
-                candidateRepos.Add(repo);
-                if (!candidateRepos.Contains("mkstewart88/AD-AccountLockoutHelper"))
-                    candidateRepos.Add("mkstewart88/AD-AccountLockoutHelper");
-                if (!candidateRepos.Contains("mkstewart88/Account-Lockout-Helper"))
-                    candidateRepos.Add("mkstewart88/Account-Lockout-Helper");
-
-                foreach (string testRepo in candidateRepos)
-                {
-                    string relVer = null;
-                    string mainVer = null;
-                    string releaseName = null;
-                    string releaseNotes = null;
-                    string foundUrl = null;
-
-                    try
-                    {
-                        string apiUrl = string.Format("https://api.github.com/repos/{0}/releases?per_page=1", testRepo);
-                        using (WebClient wc = new WebClient())
-                        {
-                            wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater");
-                            wc.Headers.Add("Accept", "application/vnd.github+json");
-                            wc.Headers.Add("Cache-Control", "no-cache");
-                            string json = wc.DownloadString(apiUrl);
-                            Match tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
-                            if (tagMatch.Success)
-                            {
-                                relVer = tagMatch.Groups[1].Value.TrimStart('v', 'V');
-                                Match nameMatch = Regex.Match(json, "\"name\"\\s*:\\s*\"([^\"]+)\"");
-                                if (nameMatch.Success) releaseName = nameMatch.Groups[1].Value;
-                                Match bodyMatch = Regex.Match(json, "\"body\"\\s*:\\s*\"([^\"]*)\"");
-                                if (bodyMatch.Success)
-                                {
-                                    try { releaseNotes = Regex.Unescape(bodyMatch.Groups[1].Value); }
-                                    catch { releaseNotes = bodyMatch.Groups[1].Value; }
-                                }
-                                MatchCollection exeMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.exe)\"");
-                                foreach (Match em in exeMatches)
-                                {
-                                    string candidateUrl = em.Groups[1].Value;
-                                    if (candidateUrl.IndexOf("MultiDomain", StringComparison.OrdinalIgnoreCase) < 0)
-                                    {
-                                        foundUrl = candidateUrl;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-
-                    string ts = DateTime.UtcNow.Ticks.ToString();
-                    string[] branches = new string[] { "main", "master" };
-                    string foundBranch = "main";
-                    foreach (string br in branches)
-                    {
-                        try
-                        {
-                            string rawUrl = string.Format("https://raw.githubusercontent.com/{0}/{1}/VERSION?t={2}", testRepo, br, ts);
-                            using (WebClient wc = new WebClient())
-                            {
-                                wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater");
-                                wc.Headers.Add("Cache-Control", "no-cache");
-                                string v = wc.DownloadString(rawUrl);
-                                if (!string.IsNullOrWhiteSpace(v))
-                                {
-                                    mainVer = v.Trim().TrimStart('v', 'V');
-                                    foundBranch = br;
-                                    break;
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-
-                    string chosenVer = relVer;
-                    if (string.IsNullOrEmpty(chosenVer))
-                    {
-                        chosenVer = mainVer;
-                    }
-                    else if (!string.IsNullOrEmpty(mainVer) && CompareVersions(mainVer, relVer) > 0)
-                    {
-                        chosenVer = mainVer;
-                        foundUrl = null;
-                    }
-
-                    if (!string.IsNullOrEmpty(chosenVer))
-                    {
-                        if (includeChangelog && string.IsNullOrEmpty(releaseNotes))
-                        {
-                            try
-                            {
-                                string clUrl = string.Format("https://raw.githubusercontent.com/{0}/{1}/CHANGELOG.md?t={2}", testRepo, foundBranch, ts);
-                                using (WebClient cwc = new WebClient())
-                                {
-                                    cwc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater");
-                                    cwc.Headers.Add("Cache-Control", "no-cache");
-                                    string cl = cwc.DownloadString(clUrl);
-                                    if (!string.IsNullOrWhiteSpace(cl))
-                                    {
-                                        Match cm = Regex.Match(cl, @"(##\s*\[" + Regex.Escape(chosenVer) + @"\][\s\S]*?)(?=\n##\s*\[|\Z)");
-                                        releaseNotes = cm.Success ? cm.Groups[1].Value.Trim() : cl.Trim();
-                                    }
-                                }
-                            }
-                            catch { }
-                        }
-
-                        res.Success = true;
-                        res.Repository = testRepo;
-                        res.LatestVersion = chosenVer;
-                        res.ReleaseName = releaseName;
-                        res.ChangelogText = releaseNotes;
-                        res.ExeDownloadUrl = foundUrl;
-                        res.IsNewer = CompareVersions(chosenVer, currentVersion) > 0;
-                        return res;
-                    }
-                }
-
-                res.Error = "Could not contact GitHub repository releases or retrieve version tag. Verify internet connection.";
-            }
-            catch (Exception ex)
-            {
-                res.Error = "Error contacting GitHub: " + ex.Message;
-            }
-            return res;
-        }
-    }
-
     public class MainForm : Form
     {
         private List<UserRecord> _currentLockedUsers = new List<UserRecord>();
         private List<UserRecord> _historicalUsers = new List<UserRecord>();
         private List<string> _discoveredDCs = new List<string>();
         private string _domainName = null;
+        private string _pdcName = null;
+        private DomainPolicyInfo _domainPolicy = null;
         private UserRecord _selectedUser = null;
         private string _selectedComputer = null;
         private QUserSessionItem _selectedSession = null;
+        private bool _isRefreshing = false;
+        private bool _suppressAccountSelection = false;
+        private bool _suppressComputerSelection = false;
+        private bool _suppressScanWindowChange = false;
+        private int _scanWindowDays = 7;
+        private int _scanLoadSeq = 0;
+        private int _computerQuerySeq = 0;
+        private int _quserQuerySeq = 0;
+        private int _forensicsQuerySeq = 0;
+        private int _callerRenderSeq = 0;
+        private Button _btnQuickRefresh;
+        private Font _monoRegular;
+        private Font _monoBold;
+
+        // Custom Domain & Credential Authentication (supports non-domain joined PCs)
+        private string _customDomain = null;
+        private string _customUsername = null;
+        private string _customPassword = null;
+        private bool _useCustomCredentials = false;
+        private string _savedDomain = "";
+        private string _savedUsername = "";
+        private Button _btnSwitchDomain;
 
         // Application Updater & GitHub Configuration
-        public const string APP_VERSION = "1.3.0";
+        public const string APP_VERSION = "1.2.1";
         private string _savedGitHubRepo = "mkstewart88/AD-AccountLockoutHelper";
         private Button _btnGitHub;
         private Button _btnUpdate;
-        private Button _btnQuickRefresh;
-        private bool _startupUpdateAvailable = false;
-        private string _startupLatestVersion = "";
-        private string _startupReleaseNotes = "";
-        private string _startupDownloadUrl = "";
 
         // UI Controls - Column 1: Accounts
         private TextBox _txtAccountFilter;
         private ComboBox _cboScanWindow;
-        private int _scanWindowDays = 7;
-        private bool _suppressScanWindowChange = false;
         private ListBox _lstCurrentAccounts;
         private ListBox _lstHistoricalAccounts;
         private Button _btnUnlock;
@@ -584,28 +291,6 @@ namespace DomainLockoutHelper
         private ToolStripStatusLabel _authModeLabel;
         private ToolStripStatusLabel _versionLabel;
         private ToolStripProgressBar _progressBar;
-        private bool _isStartupDetectBusy = false;
-        private bool _isScanBusy = false;
-        private bool _isAccountBusy = false;
-        private bool _isQuserBusy = false;
-        private int _scanLoadSeq = 0;
-        private int _accountLoadSeq = 0;
-        private int _quserLoadSeq = 0;
-
-        // Cached Fonts & In-Session DNS PTR Cache
-        private Font _rtbRegularFont;
-        private Font _rtbBoldFont;
-        private Font _listBoldFont;
-        private readonly object _ptrCacheLock = new object();
-        private Dictionary<string, string> _ptrCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        private void UpdateProgressBarVisibility()
-        {
-            if (_progressBar != null && !this.IsDisposed)
-            {
-                _progressBar.Visible = _isStartupDetectBusy || _isScanBusy || _isAccountBusy || _isQuserBusy;
-            }
-        }
 
         // Theme Support
         private bool _isDarkMode = false;
@@ -615,25 +300,6 @@ namespace DomainLockoutHelper
         private StatusStrip _statusStrip;
         private ToolTip _toolTip;
 
-        private class HistoricalAdInfo
-        {
-            public bool IsDisabled { get; set; }
-            public string DisplayName { get; set; }
-            public string UserPrincipalName { get; set; }
-            public string Email { get; set; }
-            public string Department { get; set; }
-            public string Title { get; set; }
-            public int BadPwdCount { get; set; }
-            public DateTime? PasswordLastSet { get; set; }
-            public DateTime? LastBadPasswordAttempt { get; set; }
-            public DateTime? LastLogonTimestamp { get; set; }
-            public DateTime? AccountExpires { get; set; }
-            public bool MustChangeAtNextLogon { get; set; }
-            public bool PasswordNeverExpires { get; set; }
-            public List<string> MemberOfGroups { get; set; }
-            public string ResultantPSO { get; set; }
-        }
-
         public MainForm()
         {
             LoadSavedSettings();
@@ -641,22 +307,12 @@ namespace DomainLockoutHelper
             if (_isDarkMode) ApplyTheme(true);
         }
 
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                if (_rtbRegularFont != null) { _rtbRegularFont.Dispose(); _rtbRegularFont = null; }
-                if (_rtbBoldFont != null) { _rtbBoldFont.Dispose(); _rtbBoldFont = null; }
-                if (_listBoldFont != null) { _listBoldFont.Dispose(); _listBoldFont = null; }
-                if (_toolTip != null) { _toolTip.Dispose(); _toolTip = null; }
-            }
-            base.Dispose(disposing);
-        }
-
         private void InitializeComponent()
         {
             _toolTip = new ToolTip();
-            this.Text = string.Format("Account Lockout Helper - Domain-Joined Edition (v{0})", APP_VERSION);
+            _monoRegular = GetMonospaceFont(9F);
+            _monoBold = CreateFontVariant(_monoRegular, FontStyle.Bold);
+            this.Text = "Account Lockout Helper & Root Cause Investigator (v" + APP_VERSION + ")";
             this.Size = new Size(1680, 960);
             this.MinimumSize = new Size(1280, 760);
             this.WindowState = FormWindowState.Maximized;
@@ -694,44 +350,42 @@ namespace DomainLockoutHelper
             lblTitle.AutoSize = true;
             lblTitle.Location = new Point(14, 18);
 
-            // Toolbar Order (Left -> Right): Version > GitHub Icon > Dark Mode > Refresh Forensics
-            _btnUpdate = new Button();
-            _btnUpdate.UseMnemonic = false;
-            _btnUpdate.Text = "v" + APP_VERSION;
-            _btnUpdate.AccessibleName = string.Format("Installed Version v{0} - Check for Updates", APP_VERSION);
-            _btnUpdate.Size = new Size(130, 34);
-            _btnUpdate.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnUpdate.Location = new Point(headerPanel.Width - 520, 16);
-            _btnUpdate.BackColor = Color.FromArgb(226, 232, 240);
-            _btnUpdate.ForeColor = Color.FromArgb(2, 132, 199);
-            _btnUpdate.FlatStyle = FlatStyle.Flat;
-            _btnUpdate.FlatAppearance.BorderColor = Color.FromArgb(148, 163, 184);
-            _btnUpdate.Font = new Font("Segoe UI", 8.5F, FontStyle.Bold);
-            _btnUpdate.Cursor = Cursors.Hand;
-            _btnUpdate.Click += (s, e) => CheckForUpdatesClick(s, e);
-            _toolTip.SetToolTip(_btnUpdate, string.Format("Installed: v{0} - Checking GitHub for updates... Click to open updater & changelog.", APP_VERSION));
-
+            // Group 1: Repository & Updater
             _btnGitHub = new Button();
-            _btnGitHub.Text = "";
-            _btnGitHub.AccessibleName = "Open GitHub Repository";
-            _btnGitHub.UseMnemonic = false;
-            _btnGitHub.Size = new Size(36, 34);
+            _btnGitHub.Text = "GitHub";
+            _btnGitHub.Size = new Size(85, 34);
             _btnGitHub.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnGitHub.Location = new Point(headerPanel.Width - 380, 16);
+            _btnGitHub.Location = new Point(headerPanel.Width - 799, 16);
             _btnGitHub.BackColor = Color.FromArgb(241, 245, 249);
             _btnGitHub.ForeColor = Color.FromArgb(15, 23, 42);
             _btnGitHub.FlatStyle = FlatStyle.Flat;
             _btnGitHub.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            _btnGitHub.Font = new Font("Segoe UI Semibold", 9F);
             _btnGitHub.Cursor = Cursors.Hand;
-            _btnGitHub.Paint += (s, e) => PaintGitHubOctocat(s as Control, e);
             _btnGitHub.Click += (s, e) => OpenGitHubClick(s, e);
             _toolTip.SetToolTip(_btnGitHub, "Open GitHub repository in your default web browser.");
 
+            _btnUpdate = new Button();
+            _btnUpdate.UseMnemonic = false;
+            _btnUpdate.Text = "Update";
+            _btnUpdate.Size = new Size(95, 34);
+            _btnUpdate.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnUpdate.Location = new Point(headerPanel.Width - 702, 16);
+            _btnUpdate.BackColor = Color.FromArgb(241, 245, 249);
+            _btnUpdate.ForeColor = Color.FromArgb(15, 23, 42);
+            _btnUpdate.FlatStyle = FlatStyle.Flat;
+            _btnUpdate.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            _btnUpdate.Font = new Font("Segoe UI Semibold", 9F);
+            _btnUpdate.Cursor = Cursors.Hand;
+            _btnUpdate.Click += (s, e) => CheckForUpdatesClick(s, e);
+            _toolTip.SetToolTip(_btnUpdate, "Check GitHub for the latest release, view release changelog, pull updates, and restart the executable.");
+
+            // Group 2: Display & Environment
             _btnThemeToggle = new Button();
             _btnThemeToggle.Text = "Dark Mode";
-            _btnThemeToggle.Size = new Size(102, 34);
+            _btnThemeToggle.Size = new Size(110, 34);
             _btnThemeToggle.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnThemeToggle.Location = new Point(headerPanel.Width - 320, 16);
+            _btnThemeToggle.Location = new Point(headerPanel.Width - 547, 16);
             _btnThemeToggle.BackColor = Color.FromArgb(241, 245, 249);
             _btnThemeToggle.ForeColor = Color.FromArgb(15, 23, 42);
             _btnThemeToggle.FlatStyle = FlatStyle.Flat;
@@ -741,11 +395,26 @@ namespace DomainLockoutHelper
             _btnThemeToggle.Click += (s, e) => ToggleDarkMode();
             _toolTip.SetToolTip(_btnThemeToggle, "Toggle between Dark Mode and Light Mode for server rooms and low-light environments.");
 
+            _btnSwitchDomain = new Button();
+            _btnSwitchDomain.Text = "Switch Domain / Auth";
+            _btnSwitchDomain.Size = new Size(165, 34);
+            _btnSwitchDomain.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnSwitchDomain.Location = new Point(headerPanel.Width - 425, 16);
+            _btnSwitchDomain.BackColor = Color.FromArgb(241, 245, 249);
+            _btnSwitchDomain.ForeColor = Color.FromArgb(15, 23, 42);
+            _btnSwitchDomain.FlatStyle = FlatStyle.Flat;
+            _btnSwitchDomain.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            _btnSwitchDomain.Font = new Font("Segoe UI Semibold", 9F);
+            _btnSwitchDomain.Cursor = Cursors.Hand;
+            _btnSwitchDomain.Click += (s, e) => SwitchDomainClick(s, e);
+            _toolTip.SetToolTip(_btnSwitchDomain, "Connect to a target domain or enter credentials (supports non-domain joined computers).");
+
+            // Group 3: Primary Standalone Action
             _btnQuickRefresh = new Button();
             _btnQuickRefresh.Text = "Refresh Forensics (F5)";
-            _btnQuickRefresh.Size = new Size(180, 34);
+            _btnQuickRefresh.Size = new Size(185, 34);
             _btnQuickRefresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnQuickRefresh.Location = new Point(headerPanel.Width - 194, 16);
+            _btnQuickRefresh.Location = new Point(headerPanel.Width - 195, 16);
             _btnQuickRefresh.BackColor = Color.FromArgb(37, 99, 235);
             _btnQuickRefresh.ForeColor = Color.White;
             _btnQuickRefresh.FlatStyle = FlatStyle.Flat;
@@ -759,9 +428,10 @@ namespace DomainLockoutHelper
             _lblTitle = lblTitle;
 
             headerPanel.Controls.Add(lblTitle);
-            headerPanel.Controls.Add(_btnUpdate);
             headerPanel.Controls.Add(_btnGitHub);
+            headerPanel.Controls.Add(_btnUpdate);
             headerPanel.Controls.Add(_btnThemeToggle);
+            headerPanel.Controls.Add(_btnSwitchDomain);
             headerPanel.Controls.Add(_btnQuickRefresh);
             mainLayout.Controls.Add(headerPanel, 0, 0);
 
@@ -789,10 +459,6 @@ namespace DomainLockoutHelper
             grpAccounts.Font = new Font("Segoe UI Semibold", 9.5F);
             grpAccounts.BackColor = Color.White;
             grpAccounts.Padding = new Padding(8);
-
-            _rtbRegularFont = GetMonospaceFont(9F);
-            _rtbBoldFont = new Font(_rtbRegularFont, FontStyle.Bold);
-            _listBoldFont = new Font("Segoe UI", 9.5F, FontStyle.Bold);
 
             TableLayoutPanel col1Layout = new TableLayoutPanel();
             col1Layout.Dock = DockStyle.Fill;
@@ -830,7 +496,7 @@ namespace DomainLockoutHelper
             _txtAccountFilter.Dock = DockStyle.Fill;
             _txtAccountFilter.Font = new Font("Segoe UI", 9F);
             _txtAccountFilter.Margin = new Padding(0, 3, 6, 3);
-            _txtAccountFilter.TextChanged += (s, e) => PopulateAccountLists(_selectedUser != null ? _selectedUser.SamAccountName : null);
+            _txtAccountFilter.TextChanged += (s, e) => PopulateAccountLists(_selectedUser);
             _toolTip.SetToolTip(_txtAccountFilter, "Filter accounts by username, display name, or caller computer.");
 
             Label lblWindow = new Label();
@@ -860,9 +526,12 @@ namespace DomainLockoutHelper
                     case 2: _scanWindowDays = 30; break;
                     default: _scanWindowDays = 90; break;
                 }
-                StartRefreshAsync();
+                if (!_isRefreshing)
+                {
+                    StartRefreshAsync();
+                }
             };
-            _toolTip.SetToolTip(_cboScanWindow, "Event log lookback window for Domain Controller scans (default: 7 Days).");
+            _toolTip.SetToolTip(_cboScanWindow, "Security Event Log lookback window (default: 7 Days). Changing this triggers a refresh.");
 
             filterRow.Controls.Add(lblFilter, 0, 0);
             filterRow.Controls.Add(_txtAccountFilter, 1, 0);
@@ -919,7 +588,7 @@ namespace DomainLockoutHelper
             _rtbAccountDetails.Dock = DockStyle.Fill;
             _rtbAccountDetails.ReadOnly = true;
             _rtbAccountDetails.BackColor = Color.FromArgb(250, 251, 253);
-            _rtbAccountDetails.Font = _rtbRegularFont;
+            _rtbAccountDetails.Font = _monoRegular;
             _rtbAccountDetails.ScrollBars = RichTextBoxScrollBars.Both;
             _rtbAccountDetails.WordWrap = false;
             _rtbAccountDetails.Text = "Select an account to view Active Directory attributes, lockout evidence, and root cause diagnosis.";
@@ -1044,7 +713,7 @@ namespace DomainLockoutHelper
             _rtbComputerDetails.Dock = DockStyle.Fill;
             _rtbComputerDetails.ReadOnly = true;
             _rtbComputerDetails.BackColor = Color.FromArgb(250, 251, 253);
-            _rtbComputerDetails.Font = _rtbRegularFont;
+            _rtbComputerDetails.Font = _monoRegular;
             _rtbComputerDetails.ScrollBars = RichTextBoxScrollBars.Both;
             _rtbComputerDetails.WordWrap = false;
             _rtbComputerDetails.Text = "Select a caller computer or notable IP above to inspect its Active Directory record and network status.";
@@ -1130,7 +799,6 @@ namespace DomainLockoutHelper
             _lvSessions.GridLines = true;
             _lvSessions.MultiSelect = false;
             _lvSessions.HideSelection = false;
-            _lvSessions.ShowItemToolTips = true;
             _lvSessions.Font = new Font("Segoe UI", 9.5F);
             _lvSessions.Columns.Add("User", 150);
             _lvSessions.Columns.Add("ID", 50);
@@ -1174,7 +842,7 @@ namespace DomainLockoutHelper
 
             Label lblSessionHelp = new Label();
             lblSessionHelp.Dock = DockStyle.Fill;
-            lblSessionHelp.Text = "Shows active and disconnected sessions reported on the selected computer. Target user sessions are highlighted; select any session to log off.";
+            lblSessionHelp.Text = "Shows all sessions reported on the selected computer. The investigated account is highlighted as TARGET. Select any session to enable remote logoff (verify carefully on shared PCs).";
             lblSessionHelp.Font = new Font("Segoe UI", 8.5F);
             lblSessionHelp.ForeColor = Color.FromArgb(100, 116, 139);
             lblSessionHelp.TextAlign = ContentAlignment.MiddleLeft;
@@ -1227,99 +895,48 @@ namespace DomainLockoutHelper
             statusStrip.Items.Add(_versionLabel);
             mainLayout.Controls.Add(statusStrip, 0, 2);
 
-            this.Shown += (s, e) => OnFormShownStartup();
+            this.Shown += (s, e) => StartRefreshAsync();
         }
 
-        // -------------------------------------------------------------
-        // HEADER ICON PAINTING & STATUS BADGES
-        // -------------------------------------------------------------
-        private void PaintGitHubOctocat(Control sender, PaintEventArgs e)
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (sender == null || e == null) return;
+            if (keyData == Keys.F5)
+            {
+                if (!_isRefreshing)
+                {
+                    StartRefreshAsync();
+                }
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            _customPassword = null;
+            base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_toolTip != null) { _toolTip.Dispose(); _toolTip = null; }
+                if (_monoBold != null && _monoBold != _monoRegular) { _monoBold.Dispose(); _monoBold = null; }
+                if (_monoRegular != null) { _monoRegular.Dispose(); _monoRegular = null; }
+            }
+            base.Dispose(disposing);
+        }
+
+        private void SafeBeginInvoke(Action action)
+        {
+            if (action == null || this.IsDisposed || !this.IsHandleCreated) return;
             try
             {
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                float w = (float)sender.ClientSize.Width;
-                float h = (float)sender.ClientSize.Height;
-                float iconSz = Math.Max(14.0F, Math.Min(w, h) * 0.62F);
-                float ox = (w - iconSz) / 2.0F;
-                float oy = (h - iconSz) / 2.0F;
-                float k = iconSz / 24.0F;
-
-                using (GraphicsPath path = new GraphicsPath(FillMode.Alternate))
-                {
-                    path.AddEllipse(ox + 0.5F * k, oy + 0.5F * k, 23.0F * k, 23.0F * k);
-
-                    using (GraphicsPath cat = new GraphicsPath())
-                    {
-                        cat.StartFigure();
-                        cat.AddLine(ox + 14.3F * k, oy + 23.3F * k, ox + 14.3F * k, oy + 19.6F * k);
-                        cat.AddBezier(ox + 14.3F * k, oy + 19.6F * k, ox + 14.3F * k, oy + 18.2F * k, ox + 13.7F * k, oy + 17.5F * k, ox + 13.5F * k, oy + 17.2F * k);
-                        cat.AddBezier(ox + 13.5F * k, oy + 17.2F * k, ox + 16.7F * k, oy + 16.8F * k, ox + 19.3F * k, oy + 15.6F * k, ox + 19.3F * k, oy + 11.4F * k);
-                        cat.AddBezier(ox + 19.3F * k, oy + 11.4F * k, ox + 19.3F * k, oy + 10.1F * k, ox + 18.8F * k, oy + 9.0F * k, ox + 18.1F * k, oy + 8.2F * k);
-                        cat.AddBezier(ox + 18.1F * k, oy + 8.2F * k, ox + 18.2F * k, oy + 7.9F * k, ox + 18.6F * k, oy + 6.6F * k, ox + 18.0F * k, oy + 5.0F * k);
-                        cat.AddBezier(ox + 18.0F * k, oy + 5.0F * k, ox + 18.0F * k, oy + 5.0F * k, ox + 17.0F * k, oy + 4.7F * k, ox + 14.7F * k, oy + 6.2F * k);
-                        cat.AddBezier(ox + 14.7F * k, oy + 6.2F * k, ox + 13.8F * k, oy + 5.95F * k, ox + 12.9F * k, oy + 5.83F * k, ox + 12.0F * k, oy + 5.83F * k);
-                        cat.AddBezier(ox + 12.0F * k, oy + 5.83F * k, ox + 11.1F * k, oy + 5.83F * k, ox + 10.2F * k, oy + 5.95F * k, ox + 9.3F * k, oy + 6.2F * k);
-                        cat.AddBezier(ox + 9.3F * k, oy + 6.2F * k, ox + 7.0F * k, oy + 4.7F * k, ox + 6.0F * k, oy + 5.0F * k, ox + 6.0F * k, oy + 5.0F * k);
-                        cat.AddBezier(ox + 6.0F * k, oy + 5.0F * k, ox + 5.4F * k, oy + 6.6F * k, ox + 5.8F * k, oy + 7.9F * k, ox + 5.9F * k, oy + 8.2F * k);
-                        cat.AddBezier(ox + 5.9F * k, oy + 8.2F * k, ox + 5.2F * k, oy + 9.0F * k, ox + 4.7F * k, oy + 10.1F * k, ox + 4.7F * k, oy + 11.4F * k);
-                        cat.AddBezier(ox + 4.7F * k, oy + 11.4F * k, ox + 4.7F * k, oy + 15.6F * k, ox + 7.3F * k, oy + 16.8F * k, ox + 10.5F * k, oy + 17.2F * k);
-                        cat.AddBezier(ox + 10.5F * k, oy + 17.2F * k, ox + 10.2F * k, oy + 17.45F * k, ox + 9.95F * k, oy + 17.9F * k, ox + 9.85F * k, oy + 18.6F * k);
-                        cat.AddBezier(ox + 9.85F * k, oy + 18.6F * k, ox + 8.6F * k, oy + 19.15F * k, ox + 7.1F * k, oy + 18.7F * k, ox + 6.45F * k, oy + 17.5F * k);
-                        cat.AddBezier(ox + 6.45F * k, oy + 17.5F * k, ox + 6.1F * k, oy + 16.95F * k, ox + 5.3F * k, oy + 16.7F * k, ox + 4.95F * k, oy + 16.75F * k);
-                        cat.AddBezier(ox + 4.95F * k, oy + 16.75F * k, ox + 4.75F * k, oy + 16.85F * k, ox + 5.2F * k, oy + 17.25F * k, ox + 5.5F * k, oy + 17.5F * k);
-                        cat.AddBezier(ox + 5.5F * k, oy + 17.5F * k, ox + 6.1F * k, oy + 18.0F * k, ox + 6.45F * k, oy + 18.95F * k, ox + 7.3F * k, oy + 19.55F * k);
-                        cat.AddBezier(ox + 7.3F * k, oy + 19.55F * k, ox + 8.2F * k, oy + 20.15F * k, ox + 9.2F * k, oy + 20.0F * k, ox + 9.7F * k, oy + 19.85F * k);
-                        cat.AddLine(ox + 9.7F * k, oy + 19.85F * k, ox + 9.7F * k, oy + 23.3F * k);
-                        cat.CloseFigure();
-                        path.AddPath(cat, false);
-                    }
-
-                    using (SolidBrush brush = new SolidBrush(sender.ForeColor))
-                    {
-                        g.FillPath(brush, path);
-                    }
-                }
+                this.BeginInvoke(action);
             }
-            catch { }
-        }
-
-        private void UpdateHeaderUpdateButtonState(bool updateAvailable, string latestVer, string detailNote)
-        {
-            _startupUpdateAvailable = updateAvailable;
-            if (!string.IsNullOrEmpty(latestVer)) _startupLatestVersion = latestVer;
-            if (_btnUpdate == null || _btnUpdate.IsDisposed) return;
-
-            if (updateAvailable)
-            {
-                _btnUpdate.Text = "Update Available";
-                _btnUpdate.AccessibleName = string.Format("Update Available (v{0})", _startupLatestVersion);
-                _btnUpdate.BackColor = _isDarkMode ? Color.FromArgb(69, 26, 3) : Color.FromArgb(254, 243, 199);
-                _btnUpdate.ForeColor = _isDarkMode ? Color.FromArgb(251, 191, 36) : Color.FromArgb(180, 83, 9);
-                _btnUpdate.FlatAppearance.BorderColor = _isDarkMode ? Color.FromArgb(180, 83, 9) : Color.FromArgb(245, 158, 11);
-                if (_toolTip != null)
-                {
-                    _toolTip.SetToolTip(_btnUpdate, string.Format("Update Available: v{0} (Installed: v{1}) - Click to update & view changelog.", _startupLatestVersion, APP_VERSION));
-                }
-            }
-            else
-            {
-                _btnUpdate.Text = "v" + APP_VERSION;
-                _btnUpdate.AccessibleName = string.Format("Installed Version v{0} - Check for Updates", APP_VERSION);
-                _btnUpdate.BackColor = _isDarkMode ? Color.FromArgb(30, 41, 59) : Color.FromArgb(226, 232, 240);
-                _btnUpdate.ForeColor = _isDarkMode ? Color.FromArgb(56, 189, 248) : Color.FromArgb(2, 132, 199);
-                _btnUpdate.FlatAppearance.BorderColor = _isDarkMode ? Color.FromArgb(71, 85, 105) : Color.FromArgb(148, 163, 184);
-                if (_toolTip != null)
-                {
-                    string tip = string.IsNullOrEmpty(detailNote)
-                        ? string.Format("Up to date: v{0} - Click to open updater & changelog.", APP_VERSION)
-                        : detailNote;
-                    _toolTip.SetToolTip(_btnUpdate, tip);
-                }
-            }
-            _btnUpdate.Invalidate();
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
         // -------------------------------------------------------------
@@ -1330,7 +947,7 @@ namespace DomainLockoutHelper
         {
             _isDarkMode = !_isDarkMode;
             ApplyTheme(_isDarkMode);
-            SaveSettings(_savedGitHubRepo);
+            SaveSettings(_savedDomain, _savedUsername, _savedGitHubRepo);
         }
 
         private void ApplyTheme(bool dark)
@@ -1338,6 +955,24 @@ namespace DomainLockoutHelper
             if (_btnThemeToggle != null)
             {
                 _btnThemeToggle.Text = dark ? "Light Mode" : "Dark Mode";
+            }
+            if (_btnGitHub != null)
+            {
+                _btnGitHub.BackColor = dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(241, 245, 249);
+                _btnGitHub.ForeColor = dark ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+                _btnGitHub.FlatAppearance.BorderColor = dark ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
+            }
+            if (_btnUpdate != null)
+            {
+                _btnUpdate.BackColor = dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(241, 245, 249);
+                _btnUpdate.ForeColor = dark ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+                _btnUpdate.FlatAppearance.BorderColor = dark ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
+            }
+            if (_btnSwitchDomain != null)
+            {
+                _btnSwitchDomain.BackColor = dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(241, 245, 249);
+                _btnSwitchDomain.ForeColor = dark ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+                _btnSwitchDomain.FlatAppearance.BorderColor = dark ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
             }
 
             Color bg = dark ? Color.FromArgb(15, 23, 42) : Color.FromArgb(243, 246, 250);
@@ -1351,16 +986,6 @@ namespace DomainLockoutHelper
             this.BackColor = bg;
             ApplyThemeRecursive(this, dark, bg, surface, textPrimary, textSecondary, inputBg, btnBg, btnBorder);
 
-            // Re-apply explicit custom colors for header special buttons after recursive pass
-            if (_btnGitHub != null)
-            {
-                _btnGitHub.BackColor = dark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(241, 245, 249);
-                _btnGitHub.ForeColor = dark ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
-                _btnGitHub.FlatAppearance.BorderColor = dark ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
-                _btnGitHub.Invalidate();
-            }
-            UpdateHeaderUpdateButtonState(_startupUpdateAvailable, _startupLatestVersion, null);
-
             if (_statusStrip != null)
             {
                 _statusStrip.BackColor = dark ? Color.FromArgb(15, 23, 42) : Color.FromArgb(232, 238, 246);
@@ -1370,7 +995,9 @@ namespace DomainLockoutHelper
             if (_domainInfoLabel != null) _domainInfoLabel.ForeColor = textSecondary;
             if (_authModeLabel != null)
             {
-                _authModeLabel.ForeColor = dark ? Color.FromArgb(96, 165, 250) : Color.FromArgb(37, 99, 235);
+                _authModeLabel.ForeColor = _useCustomCredentials
+                    ? (dark ? Color.FromArgb(74, 222, 128) : Color.FromArgb(22, 163, 74))
+                    : (dark ? Color.FromArgb(96, 165, 250) : Color.FromArgb(37, 99, 235));
             }
             if (_versionLabel != null) _versionLabel.ForeColor = textSecondary;
 
@@ -1469,17 +1096,24 @@ namespace DomainLockoutHelper
         }
 
         // -------------------------------------------------------------
-        // SETTINGS PERSISTENCE (UI THEME & GITHUB REPOSITORY ONLY)
-        // Zero credential storage: uses native Integrated Windows Auth.
+        // CREDENTIAL & SETTINGS PERSISTENCE (SAVED DOMAIN & USERNAME ONLY)
+        // Passwords are kept strictly in volatile memory and NEVER saved.
         // -------------------------------------------------------------
         private void LoadSavedSettings()
         {
+            bool foundDarkInRegistry = false;
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\AccountLockoutHelper", false))
                 {
                     if (key != null)
                     {
+                        object domObj = key.GetValue("LastDomain");
+                        if (domObj != null) _savedDomain = domObj.ToString();
+
+                        object userObj = key.GetValue("LastUsername");
+                        if (userObj != null) _savedUsername = userObj.ToString();
+
                         object repoObj = key.GetValue("LastGitHubRepo");
                         if (repoObj != null && !string.IsNullOrEmpty(repoObj.ToString())) _savedGitHubRepo = repoObj.ToString();
 
@@ -1488,249 +1122,530 @@ namespace DomainLockoutHelper
                         {
                             string ds = darkObj.ToString().Trim();
                             _isDarkMode = ds == "1" || ds.Equals("true", StringComparison.OrdinalIgnoreCase);
+                            foundDarkInRegistry = true;
                         }
                     }
                 }
             }
             catch { }
 
-            try
+            if (string.IsNullOrEmpty(_savedDomain) || string.IsNullOrEmpty(_savedUsername) || !foundDarkInRegistry)
             {
-                string iniPath = Path.Combine(AppDomainHelper.AppDataRoot, "settings.ini");
-                if (File.Exists(iniPath))
+                try
                 {
-                    string[] lines = File.ReadAllLines(iniPath);
-                    for (int i = 0; i < lines.Length; i++)
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    string iniPath = Path.Combine(appData, @"AccountLockoutHelper\settings.ini");
+                    if (File.Exists(iniPath))
                     {
-                        string line = lines[i];
-                        if (line.StartsWith("LastGitHubRepo=", StringComparison.OrdinalIgnoreCase))
+                        string[] lines = File.ReadAllLines(iniPath);
+                        for (int i = 0; i < lines.Length; i++)
                         {
-                            _savedGitHubRepo = line.Substring("LastGitHubRepo=".Length).Trim();
-                        }
-                        else if (line.StartsWith("DarkMode=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string ds = line.Substring("DarkMode=".Length).Trim();
-                            _isDarkMode = ds == "1" || ds.Equals("true", StringComparison.OrdinalIgnoreCase);
+                            string line = lines[i];
+                            if (line.StartsWith("LastDomain=", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(_savedDomain))
+                            {
+                                _savedDomain = line.Substring("LastDomain=".Length).Trim();
+                            }
+                            else if (line.StartsWith("LastUsername=", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(_savedUsername))
+                            {
+                                _savedUsername = line.Substring("LastUsername=".Length).Trim();
+                            }
+                            else if (line.StartsWith("LastGitHubRepo=", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _savedGitHubRepo = line.Substring("LastGitHubRepo=".Length).Trim();
+                            }
+                            else if (line.StartsWith("DarkMode=", StringComparison.OrdinalIgnoreCase) && !foundDarkInRegistry)
+                            {
+                                string ds = line.Substring("DarkMode=".Length).Trim();
+                                _isDarkMode = ds == "1" || ds.Equals("true", StringComparison.OrdinalIgnoreCase);
+                            }
                         }
                     }
                 }
+                catch { }
             }
-            catch { }
 
-            // Auto-migrate legacy or invalid repository name to default GitHub repository
-            if (string.IsNullOrEmpty(_savedGitHubRepo) ||
-                _savedGitHubRepo.Equals("mkstewart88/Account-Lockout-Helper", StringComparison.OrdinalIgnoreCase) ||
-                !AppDomainHelper.IsValidGitHubRepoSlug(_savedGitHubRepo))
+            // Auto-migrate legacy repository name and validate owner/repo format
+            if (!IsValidGitHubRepo(_savedGitHubRepo) || _savedGitHubRepo.Equals("mkstewart88/Account-Lockout-Helper", StringComparison.OrdinalIgnoreCase))
             {
                 _savedGitHubRepo = "mkstewart88/AD-AccountLockoutHelper";
             }
         }
 
-        private void SaveSettings(string repo = null)
+        private void SaveSettings(string domain, string username, string repo = null)
         {
-            if (!string.IsNullOrEmpty(repo) && AppDomainHelper.IsValidGitHubRepoSlug(repo))
+            _savedDomain = domain ?? "";
+            _savedUsername = username ?? "";
+            if (!string.IsNullOrEmpty(repo) && IsValidGitHubRepo(repo))
             {
                 _savedGitHubRepo = repo.Trim();
             }
 
+            // 1. Registry persistence in HKCU (primary)
+            bool savedToRegistry = false;
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\AccountLockoutHelper"))
                 {
                     if (key != null)
                     {
+                        key.SetValue("LastDomain", _savedDomain, RegistryValueKind.String);
+                        key.SetValue("LastUsername", _savedUsername, RegistryValueKind.String);
                         key.SetValue("LastGitHubRepo", _savedGitHubRepo ?? "mkstewart88/AD-AccountLockoutHelper", RegistryValueKind.String);
                         key.SetValue("DarkMode", _isDarkMode ? "1" : "0", RegistryValueKind.String);
+                        savedToRegistry = true;
                     }
                 }
             }
             catch { }
 
+            // 2. Local AppData file fallback only if Registry write fails
+            if (!savedToRegistry)
+            {
+                try
+                {
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    string folder = Path.Combine(appData, "AccountLockoutHelper");
+                    if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
+                    string iniPath = Path.Combine(folder, "settings.ini");
+                    File.WriteAllText(iniPath, string.Format("LastDomain={0}\r\nLastUsername={1}\r\nLastGitHubRepo={2}\r\nDarkMode={3}\r\n", _savedDomain, _savedUsername, _savedGitHubRepo, _isDarkMode ? "1" : "0"));
+                }
+                catch { }
+            }
+        }
+
+        public static bool IsValidGitHubRepo(string repo)
+        {
+            if (string.IsNullOrEmpty(repo)) return false;
+            return Regex.IsMatch(repo.Trim(), @"^[A-Za-z0-9][A-Za-z0-9_.\-]*/[A-Za-z0-9][A-Za-z0-9_.\-]*$");
+        }
+
+        private static string EscapeLdapFilter(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            StringBuilder sb = new StringBuilder(value.Length + 8);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                switch (c)
+                {
+                    case '\\': sb.Append(@"\5c"); break;
+                    case '*': sb.Append(@"\2a"); break;
+                    case '(': sb.Append(@"\28"); break;
+                    case ')': sb.Append(@"\29"); break;
+                    case '\0': sb.Append(@"\00"); break;
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string FormatXPathLiteral(string value)
+        {
+            if (value == null) return "''";
+            string xmlSafe = value.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+            if (xmlSafe.IndexOf('\'') < 0)
+            {
+                return "'" + xmlSafe + "'";
+            }
+            if (xmlSafe.IndexOf('"') < 0)
+            {
+                return "\"" + xmlSafe + "\"";
+            }
+            return null;
+        }
+
+        private static string DecodeXmlEntities(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.IndexOf('&') < 0) return value;
+            string s = Regex.Replace(value, @"&#x([0-9A-Fa-f]+);", delegate(Match m)
+            {
+                int code;
+                if (int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out code) &&
+                    code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF))
+                    return char.ConvertFromUtf32(code);
+                return m.Value;
+            });
+            s = Regex.Replace(s, @"&#([0-9]+);", delegate(Match m)
+            {
+                int code;
+                if (int.TryParse(m.Groups[1].Value, out code) &&
+                    code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF))
+                    return char.ConvertFromUtf32(code);
+                return m.Value;
+            });
+            return s.Replace("&lt;", "<")
+                    .Replace("&gt;", ">")
+                    .Replace("&quot;", "\"")
+                    .Replace("&apos;", "'")
+                    .Replace("&amp;", "&");
+        }
+
+        private static bool IsIpAddress(string target)
+        {
+            if (string.IsNullOrEmpty(target)) return false;
+            IPAddress parsed;
+            return IPAddress.TryParse(target.Trim(), out parsed);
+        }
+
+        private static bool IsValidHostTarget(string host)
+        {
+            if (string.IsNullOrEmpty(host) || host.Length > 255) return false;
+            return Regex.IsMatch(host, @"^[A-Za-z0-9][A-Za-z0-9.\-]*$");
+        }
+
+        private static bool IsValidSessionId(string sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return false;
+            return Regex.IsMatch(sessionId.Trim(), @"^\d+$");
+        }
+
+        private static Font CreateFontVariant(Font baseFont, FontStyle style)
+        {
+            if (baseFont == null) return null;
+            if (baseFont.Style == style) return baseFont;
             try
             {
-                string folder = AppDomainHelper.AppDataRoot;
-                if (!Directory.Exists(folder)) Directory.CreateDirectory(folder);
-                string iniPath = Path.Combine(folder, "settings.ini");
-                File.WriteAllText(
-                    iniPath,
-                    string.Format("LastGitHubRepo={0}\r\nDarkMode={1}\r\n",
-                        _savedGitHubRepo,
-                        _isDarkMode ? "1" : "0"));
+                return new Font(baseFont, style);
             }
-            catch { }
+            catch
+            {
+                return baseFont;
+            }
+        }
+
+        private static void RunBoundedParallel<T>(IList<T> items, int maxConcurrency, Action<T> workerAction)
+        {
+            if (items == null || items.Count == 0 || workerAction == null) return;
+            if (items.Count == 1 || maxConcurrency <= 1)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    workerAction(items[i]);
+                }
+                return;
+            }
+
+            int nextIdx = -1;
+            int workerCount = Math.Min(maxConcurrency, items.Count);
+            int remaining = workerCount;
+            using (ManualResetEvent doneEvt = new ManualResetEvent(false))
+            {
+                for (int w = 0; w < workerCount; w++)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                int idx = Interlocked.Increment(ref nextIdx);
+                                if (idx >= items.Count) break;
+                                workerAction(items[idx]);
+                            }
+                        }
+                        finally
+                        {
+                            if (Interlocked.Decrement(ref remaining) == 0)
+                            {
+                                doneEvt.Set();
+                            }
+                        }
+                    });
+                }
+                doneEvt.WaitOne();
+            }
+        }
+
+        private static void RunProcessWithTimeout(string fileName, string arguments, int timeoutMs, out string stdout, out string stderr, out int exitCode, out bool timedOut)
+        {
+            StringBuilder outBuf = new StringBuilder();
+            StringBuilder errBuf = new StringBuilder();
+            object outLock = new object();
+            object errLock = new object();
+            stdout = "";
+            stderr = "";
+            exitCode = -1;
+            timedOut = false;
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = fileName;
+            psi.Arguments = arguments;
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+
+            using (Process proc = new Process())
+            {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null)
+                    {
+                        lock (outLock) { outBuf.AppendLine(e.Data); }
+                    }
+                };
+                proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null)
+                    {
+                        lock (errLock) { errBuf.AppendLine(e.Data); }
+                    }
+                };
+
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                if (!proc.WaitForExit(timeoutMs))
+                {
+                    timedOut = true;
+                    try { proc.Kill(); } catch { }
+                    try { proc.WaitForExit(2000); } catch { }
+                }
+                else
+                {
+                    // Parameterless WaitForExit ensures async output buffers finish flushing
+                    proc.WaitForExit();
+                    exitCode = proc.ExitCode;
+                }
+            }
+
+            lock (outLock) { stdout = outBuf.ToString(); }
+            lock (errLock) { stderr = errBuf.ToString(); }
+        }
+
+        private static string FormatAdInterval(long interval100ns, string zeroText)
+        {
+            if (interval100ns == 0 || interval100ns == long.MinValue) return zeroText;
+            double abs100ns = (interval100ns < 0) ? -(double)interval100ns : (double)interval100ns;
+            double totalMinutes = abs100ns / 600000000.0;
+            if (totalMinutes >= 1440.0)
+            {
+                double days = totalMinutes / 1440.0;
+                return (Math.Abs(days - Math.Round(days)) < 0.01)
+                    ? string.Format("{0:F0} day(s)", days)
+                    : string.Format("{0:F1} days", days);
+            }
+            if (totalMinutes >= 60.0)
+            {
+                double hours = totalMinutes / 60.0;
+                return (Math.Abs(hours - Math.Round(hours)) < 0.01)
+                    ? string.Format("{0:F0} hour(s)", hours)
+                    : string.Format("{0:F1} hours", hours);
+            }
+            return string.Format("{0:F0} minute(s)", totalMinutes);
+        }
+
+        private DomainPolicyInfo FetchDomainPolicy(string targetServerOrDomain)
+        {
+            try
+            {
+                string rootDsePath = !string.IsNullOrEmpty(targetServerOrDomain) && !targetServerOrDomain.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+                    ? "LDAP://" + targetServerOrDomain + "/RootDSE"
+                    : "LDAP://RootDSE";
+
+                string defaultNc = null;
+                string dnsHost = null;
+                using (DirectoryEntry rootDse = GetDirectoryEntryFromPath(rootDsePath))
+                {
+                    if (rootDse.Properties["defaultNamingContext"] != null && rootDse.Properties["defaultNamingContext"].Count > 0)
+                        defaultNc = rootDse.Properties["defaultNamingContext"][0].ToString();
+                    if (rootDse.Properties["dnsHostName"] != null && rootDse.Properties["dnsHostName"].Count > 0)
+                        dnsHost = rootDse.Properties["dnsHostName"][0].ToString();
+                }
+
+                if (string.IsNullOrEmpty(defaultNc)) return null;
+
+                string domainNcPath = !string.IsNullOrEmpty(targetServerOrDomain) && !targetServerOrDomain.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+                    ? string.Format("LDAP://{0}/{1}", targetServerOrDomain, defaultNc)
+                    : "LDAP://" + defaultNc;
+
+                using (DirectoryEntry domEntry = GetDirectoryEntryFromPath(domainNcPath))
+                {
+                    domEntry.RefreshCache(new string[] { "lockoutThreshold", "lockoutDuration", "lockoutObservationWindow", "maxPwdAge", "minPwdLength" });
+                    DomainPolicyInfo info = new DomainPolicyInfo();
+                    info.SourceDC = !string.IsNullOrEmpty(dnsHost) ? dnsHost : targetServerOrDomain;
+
+                    if (domEntry.Properties["lockoutThreshold"].Count > 0)
+                        info.LockoutThreshold = Convert.ToInt32(domEntry.Properties["lockoutThreshold"][0]);
+                    if (domEntry.Properties["lockoutDuration"].Count > 0)
+                        info.LockoutDurationText = FormatAdInterval(GetInt64FromLargeInt(domEntry.Properties["lockoutDuration"][0]), "Until administrator unlocks");
+                    if (domEntry.Properties["lockoutObservationWindow"].Count > 0)
+                        info.ObservationWindowText = FormatAdInterval(GetInt64FromLargeInt(domEntry.Properties["lockoutObservationWindow"][0]), "0 minutes");
+                    if (domEntry.Properties["maxPwdAge"].Count > 0)
+                        info.MaxPasswordAgeText = FormatAdInterval(GetInt64FromLargeInt(domEntry.Properties["maxPwdAge"][0]), "Never expires");
+                    if (domEntry.Properties["minPwdLength"].Count > 0)
+                        info.MinPasswordLength = Convert.ToInt32(domEntry.Properties["minPwdLength"][0]);
+
+                    return info;
+                }
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private DirectoryEntry CreateLdapRootEntry(string domainOverride = null)
         {
             string targetDom = !string.IsNullOrEmpty(domainOverride) && !domainOverride.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
                 ? domainOverride
-                : _domainName;
+                : (!string.IsNullOrEmpty(_customDomain) ? _customDomain : _domainName);
 
-            if (!string.IsNullOrEmpty(targetDom))
+            if (_useCustomCredentials && !string.IsNullOrEmpty(_customUsername))
             {
-                return new DirectoryEntry("LDAP://" + targetDom);
+                string path = !string.IsNullOrEmpty(targetDom) ? "LDAP://" + targetDom : "LDAP://RootDSE";
+                return new DirectoryEntry(path, _customUsername, _customPassword, AuthenticationTypes.Secure);
             }
-            return new DirectoryEntry();
-        }
-
-        private DirectorySearcher CreateDirectorySearcher(string domainOverride = null)
-        {
-            return new DirectorySearcher(CreateLdapRootEntry(domainOverride));
+            else
+            {
+                if (!string.IsNullOrEmpty(targetDom))
+                {
+                    return new DirectoryEntry("LDAP://" + targetDom);
+                }
+                else
+                {
+                    return new DirectoryEntry();
+                }
+            }
         }
 
         private DirectoryEntry GetDirectoryEntryFromPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return new DirectoryEntry();
-            return new DirectoryEntry(path);
+            if (_useCustomCredentials && !string.IsNullOrEmpty(_customUsername))
+            {
+                return new DirectoryEntry(path, _customUsername, _customPassword, AuthenticationTypes.Secure);
+            }
+            else
+            {
+                return new DirectoryEntry(path);
+            }
         }
 
-        private EventLogSession CreateEventLogSession(string targetServer)
+        private EventLogSession CreateEventLogSession(string targetServer, string defaultDomain)
         {
-            return new EventLogSession(targetServer);
+            if (_useCustomCredentials && !string.IsNullOrEmpty(_customUsername) && _customPassword != null)
+            {
+                string dom = !string.IsNullOrEmpty(defaultDomain) && !defaultDomain.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+                    ? defaultDomain
+                    : _customDomain;
+                string user = _customUsername;
+                if (user.Contains("\\"))
+                {
+                    string[] parts = user.Split(new char[] { '\\' }, 2);
+                    dom = parts[0];
+                    user = parts[1];
+                }
+                else if (user.Contains("@"))
+                {
+                    string[] parts = user.Split(new char[] { '@' }, 2);
+                    user = parts[0];
+                    dom = parts[1];
+                }
+
+                SecureString secPass = new SecureString();
+                try
+                {
+                    for (int i = 0; i < _customPassword.Length; i++)
+                    {
+                        secPass.AppendChar(_customPassword[i]);
+                    }
+                    secPass.MakeReadOnly();
+                    return new EventLogSession(targetServer, dom, user, secPass, SessionAuthentication.Default);
+                }
+                finally
+                {
+                    secPass.Dispose();
+                }
+            }
+            else
+            {
+                return new EventLogSession(targetServer);
+            }
         }
 
         private PrincipalContext CreatePrincipalContext(string domainOverride = null)
         {
             string targetDom = !string.IsNullOrEmpty(domainOverride) && !domainOverride.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
                 ? domainOverride
-                : _domainName;
+                : (!string.IsNullOrEmpty(_customDomain) ? _customDomain : _domainName);
 
-            if (!string.IsNullOrEmpty(targetDom))
+            if (_useCustomCredentials && !string.IsNullOrEmpty(_customUsername))
             {
-                return new PrincipalContext(ContextType.Domain, targetDom);
+                return new PrincipalContext(ContextType.Domain, targetDom, null, ContextOptions.Negotiate, _customUsername, _customPassword);
             }
-            return new PrincipalContext(ContextType.Domain);
-        }
-
-        private void UpdateAuthModeStatusLabel()
-        {
-            if (_authModeLabel == null || _authModeLabel.IsDisposed) return;
-
-            string joined = AppDomainHelper.GetJoinedComputerDomainSafe();
-            string domDisplay = !string.IsNullOrEmpty(_domainName) && !_domainName.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
-                ? _domainName
-                : joined;
-            _authModeLabel.Text = !string.IsNullOrEmpty(domDisplay)
-                ? string.Format("[{0} | Integrated Windows Auth]", domDisplay)
-                : "[Integrated Windows Auth]";
-            _authModeLabel.ForeColor = _isDarkMode ? Color.FromArgb(96, 165, 250) : Color.FromArgb(37, 99, 235);
-        }
-
-        private void OnFormShownStartup()
-        {
-            try
+            else
             {
-                string stalePrevExe = Path.Combine(AppDomainHelper.AppDataRoot, @"Updates\AccountLockoutHelper_prev.exe");
-                if (File.Exists(stalePrevExe)) File.Delete(stalePrevExe);
-            }
-            catch { }
-
-            UpdateHeaderUpdateButtonState(false, "", null);
-            UpdateAuthModeStatusLabel();
-
-            System.Windows.Forms.Timer startupUpdateTimer = new System.Windows.Forms.Timer();
-            startupUpdateTimer.Interval = 1800;
-            startupUpdateTimer.Tick += (ts, te) =>
-            {
-                startupUpdateTimer.Stop();
-                startupUpdateTimer.Dispose();
-                if (!this.IsDisposed) StartStartupUpdateCheckAsync();
-            };
-            startupUpdateTimer.Start();
-
-            StartJoinedDomainStartupAsync();
-        }
-
-        private void StartStartupUpdateCheckAsync()
-        {
-            ThreadPool.QueueUserWorkItem(state =>
-            {
-                GitHubReleaseCheckResult res = AppDomainHelper.QueryGitHubLatestRelease(_savedGitHubRepo, APP_VERSION, false);
-                if (this.IsDisposed) return;
-                try
+                if (!string.IsNullOrEmpty(targetDom))
                 {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (this.IsDisposed) return;
-                        if (res != null && res.Success)
-                        {
-                            _startupLatestVersion = res.LatestVersion ?? "";
-                            _startupReleaseNotes = res.ChangelogText ?? "";
-                            _startupDownloadUrl = res.ExeDownloadUrl ?? "";
-                            if (!string.IsNullOrEmpty(res.Repository)) _savedGitHubRepo = res.Repository;
-                            string tip = res.IsNewer
-                                ? string.Format("Update Available: v{0} (Installed: v{1}) - Click to update & view changelog.", _startupLatestVersion, APP_VERSION)
-                                : string.Format("Up to date: v{0} - Click to open updater & changelog.", APP_VERSION);
-                            UpdateHeaderUpdateButtonState(res.IsNewer, _startupLatestVersion, tip);
-                        }
-                        else
-                        {
-                            UpdateHeaderUpdateButtonState(false, "", string.Format("Installed: v{0} - Click to check for updates.", APP_VERSION));
-                        }
-                    }));
+                    return new PrincipalContext(ContextType.Domain, targetDom);
                 }
-                catch { }
-            });
+                else
+                {
+                    return new PrincipalContext(ContextType.Domain);
+                }
+            }
         }
 
-        private void StartJoinedDomainStartupAsync()
+        private void SwitchDomainClick(object sender, EventArgs e)
         {
-            _isStartupDetectBusy = true;
-            UpdateProgressBarVisibility();
-            _statusLabel.Text = "Verifying joined Active Directory domain using Integrated Windows Auth...";
+            string initialDom = !string.IsNullOrEmpty(_customDomain)
+                ? _customDomain
+                : (!string.IsNullOrEmpty(_savedDomain)
+                    ? _savedDomain
+                    : (!string.IsNullOrEmpty(_domainName) && !_domainName.Equals("Unknown", StringComparison.OrdinalIgnoreCase) ? _domainName : ""));
 
-            ThreadPool.QueueUserWorkItem(state =>
+            string initialUser = !string.IsNullOrEmpty(_customUsername) ? _customUsername : _savedUsername;
+
+            using (DomainCredentialsDialog dlg = new DomainCredentialsDialog(initialDom, initialUser, _isDarkMode))
             {
-                string joinedDomain = "";
-                bool domainReachable = false;
-
-                try
+                if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
-                    joinedDomain = AppDomainHelper.GetJoinedComputerDomainSafe();
-                    if (!string.IsNullOrEmpty(joinedDomain))
+                    if (dlg.UseIntegratedAuth)
                     {
-                        try
+                        _useCustomCredentials = false;
+                        _customDomain = null;
+                        _customUsername = null;
+                        _customPassword = null;
+                        if (_authModeLabel != null)
                         {
-                            using (DirectoryEntry rootDse = new DirectoryEntry("LDAP://" + joinedDomain + "/RootDSE"))
-                            {
-                                object test = rootDse.NativeObject;
-                                if (test != null) domainReachable = true;
-                            }
+                            _authModeLabel.Text = "[Integrated Auth]";
+                            _authModeLabel.ForeColor = _isDarkMode ? Color.FromArgb(96, 165, 250) : Color.FromArgb(37, 99, 235);
                         }
-                        catch { }
                     }
-                }
-                catch { }
-
-                if (this.IsDisposed) return;
-                try
-                {
-                    this.BeginInvoke((Action)(() =>
+                    else
                     {
-                        if (this.IsDisposed) return;
-                        _isStartupDetectBusy = false;
-                        UpdateProgressBarVisibility();
+                        string domInput = (dlg.DomainName ?? "").Trim();
+                        string userInput = (dlg.Username ?? "").Trim();
 
-                        if (domainReachable)
+                        if (string.IsNullOrEmpty(domInput))
                         {
-                            _statusLabel.Text = string.Format("Connected to joined domain '{0}' using Integrated Windows Auth.", joinedDomain);
-                            UpdateAuthModeStatusLabel();
-                            StartRefreshAsync();
+                            MessageBox.Show("Please enter a target domain name or Domain Controller hostname.", "Domain Required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
                         }
-                        else
+
+                        _useCustomCredentials = true;
+                        _customDomain = domInput;
+                        _customUsername = userInput;
+                        _customPassword = dlg.Password;
+
+                        // Save the last used domain and username (NEVER the password!)
+                        SaveSettings(_customDomain, _customUsername);
+
+                        if (_authModeLabel != null)
                         {
-                            UpdateAuthModeStatusLabel();
-                            _domainInfoLabel.Text = string.IsNullOrEmpty(joinedDomain)
-                                ? "Domain: Not domain-joined"
-                                : string.Format("Domain: {0} (Unreachable)", joinedDomain);
-                            _statusLabel.Text = string.IsNullOrEmpty(joinedDomain)
-                                ? "Not domain-joined. This Zero-EDR edition requires a domain-joined PC (use Multi-Domain edition for workgroup PCs)."
-                                : string.Format("Joined domain '{0}' could not be reached. Connect to domain/VPN and press F5.", joinedDomain);
+                            string displayUser = !string.IsNullOrEmpty(_customUsername) ? _customUsername : "Default";
+                            _authModeLabel.Text = string.Format("[Auth: {0}\\{1}]", _customDomain, displayUser);
+                            _authModeLabel.ForeColor = _isDarkMode ? Color.FromArgb(74, 222, 128) : Color.FromArgb(22, 163, 74);
                         }
-                    }));
+                    }
+
+                    // Once connected, start the search over with new credentials
+                    StartRefreshAsync();
                 }
-                catch { }
-            });
+            }
         }
 
         private void OpenGitHubClick(object sender, EventArgs e)
@@ -1738,19 +1653,11 @@ namespace DomainLockoutHelper
             try
             {
                 string target = string.IsNullOrEmpty(_savedGitHubRepo) ? "mkstewart88/AD-AccountLockoutHelper" : _savedGitHubRepo.Trim();
-                string url;
-                if (AppDomainHelper.IsValidGitHubRepoSlug(target))
+                if (!IsValidGitHubRepo(target))
                 {
-                    url = "https://github.com/" + target;
+                    target = "mkstewart88/AD-AccountLockoutHelper";
                 }
-                else if (AppDomainHelper.IsAllowedGitHubUrl(target))
-                {
-                    url = target;
-                }
-                else
-                {
-                    url = "https://github.com/mkstewart88/AD-AccountLockoutHelper";
-                }
+                string url = "https://github.com/" + target;
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
             }
             catch (Exception ex)
@@ -1761,22 +1668,13 @@ namespace DomainLockoutHelper
 
         private void CheckForUpdatesClick(object sender, EventArgs e)
         {
-            using (UpdateDialog dlg = new UpdateDialog(APP_VERSION, _savedGitHubRepo, _isDarkMode, res =>
-            {
-                if (res != null && res.Success)
-                {
-                    _startupLatestVersion = res.LatestVersion ?? "";
-                    _startupReleaseNotes = res.ChangelogText ?? "";
-                    _startupDownloadUrl = res.ExeDownloadUrl ?? "";
-                    UpdateHeaderUpdateButtonState(res.IsNewer, res.LatestVersion, null);
-                }
-            }))
+            using (UpdateDialog dlg = new UpdateDialog(APP_VERSION, _savedGitHubRepo, _isDarkMode))
             {
                 dlg.ShowDialog(this);
                 if (!string.IsNullOrEmpty(dlg.Repository) && !dlg.Repository.Equals(_savedGitHubRepo, StringComparison.OrdinalIgnoreCase))
                 {
                     _savedGitHubRepo = dlg.Repository;
-                    SaveSettings(_savedGitHubRepo);
+                    SaveSettings(_savedDomain, _savedUsername, _savedGitHubRepo);
                 }
             }
         }
@@ -1787,21 +1685,19 @@ namespace DomainLockoutHelper
         // -------------------------------------------------------------
         private void StartRefreshAsync()
         {
-            int scanSeq = ++_scanLoadSeq;
-            int windowDays = _scanWindowDays;
-
-            if (_btnRefreshLockouts != null) _btnRefreshLockouts.Enabled = false;
+            if (_isRefreshing) return;
+            _isRefreshing = true;
+            _btnRefreshLockouts.Enabled = false;
             if (_btnQuickRefresh != null) _btnQuickRefresh.Enabled = false;
-            if (_cboScanWindow != null) _cboScanWindow.Enabled = false;
+            _progressBar.Visible = true;
+            _statusLabel.Text = "Discovering Active Directory Domain Controllers and active locked users...";
 
-            lock (_ptrCacheLock)
-            {
-                _ptrCache.Clear();
-            }
-
-            _isScanBusy = true;
-            UpdateProgressBarVisibility();
-            _statusLabel.Text = string.Format("Discovering Active Directory Domain Controllers and pulling logs ({0}d window)...", windowDays);
+            bool useCustom = _useCustomCredentials;
+            string customDomain = _customDomain;
+            string customUser = _customUsername;
+            string customPass = _customPassword;
+            int windowDays = _scanWindowDays;
+            int scanSeq = Interlocked.Increment(ref _scanLoadSeq);
 
             ThreadPool.QueueUserWorkItem(state =>
             {
@@ -1809,75 +1705,183 @@ namespace DomainLockoutHelper
                 List<UserRecord> lockedUsers = new List<UserRecord>();
                 List<UserRecord> historicalUsers = new List<UserRecord>();
                 Dictionary<string, bool> disabledAccountCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                List<string> eventLogErrors = new List<string>();
                 string domainName = "Unknown";
+                string pdcName = null;
+                DomainPolicyInfo domainPolicy = null;
                 string errorMsg = null;
+                string ldapTarget = null;
 
                 try
                 {
-                    // 1. Discover Domain Controllers using Integrated Windows Auth on the joined domain
-                    try
+                    // 1. Discover Domain Controllers & PDC Emulator (supports custom domain or local joined domain)
+                    if (useCustom && !string.IsNullOrEmpty(customDomain))
                     {
-                        Domain currentDomain = Domain.GetCurrentDomain();
-                        domainName = currentDomain.Name;
-                        foreach (DomainController dc in currentDomain.DomainControllers)
+                        domainName = customDomain;
+                        try
                         {
-                            dcs.Add(dc.Name);
+                            DirectoryContext dirCtx;
+                            if (!string.IsNullOrEmpty(customUser))
+                            {
+                                dirCtx = new DirectoryContext(DirectoryContextType.Domain, customDomain, customUser, customPass);
+                            }
+                            else
+                            {
+                                dirCtx = new DirectoryContext(DirectoryContextType.Domain, customDomain);
+                            }
+                            using (Domain customDomainObj = Domain.GetDomain(dirCtx))
+                            {
+                                domainName = customDomainObj.Name;
+                                try
+                                {
+                                    using (DomainController pdc = customDomainObj.PdcRoleOwner)
+                                    {
+                                        if (pdc != null) pdcName = pdc.Name;
+                                    }
+                                }
+                                catch { }
+                                foreach (DomainController dc in customDomainObj.DomainControllers)
+                                {
+                                    using (dc)
+                                    {
+                                        if (!dcs.Exists(existing => string.Equals(existing, dc.Name, StringComparison.OrdinalIgnoreCase)))
+                                            dcs.Add(dc.Name);
+                                    }
+                                }
+                            }
                         }
-                    }
-                    catch
-                    {
-                        string logonServer = Environment.GetEnvironmentVariable("LOGONSERVER");
-                        if (!string.IsNullOrEmpty(logonServer))
+                        catch
                         {
-                            dcs.Add(logonServer.TrimStart('\\'));
-                        }
-                        string userDomain = Environment.GetEnvironmentVariable("USERDNSDOMAIN");
-                        if (!string.IsNullOrEmpty(userDomain)) domainName = userDomain;
-                    }
-
-                    if (dcs.Count == 0)
-                    {
-                        errorMsg = "No Active Directory Domain Controllers could be contacted using Integrated Windows Auth. Verify domain join, network, or VPN.";
-                    }
-                    else
-                    {
-                        // Pre-map discovered DC IPs so Notable Client IPs identify DCs even without DNS PTR zones
-                        AppDomainHelper.RunBoundedParallel(dcs, 4, delegate(string dcHost)
-                        {
-                            if (this.IsDisposed || scanSeq != _scanLoadSeq) return;
+                            // Fallback for non-domain PCs when a specific DC hostname is given and DNS SRV lookup fails
                             try
                             {
-                                IPAddress[] addrs = Dns.GetHostAddresses(dcHost);
-                                lock (_ptrCacheLock)
+                                using (DirectoryEntry rootDse = GetDirectoryEntryFromPath("LDAP://" + customDomain + "/RootDSE"))
                                 {
-                                    foreach (IPAddress a in addrs)
+                                    if (rootDse.Properties["dnsHostName"] != null && rootDse.Properties["dnsHostName"].Count > 0)
                                     {
-                                        if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                                        string dcHost = rootDse.Properties["dnsHostName"][0].ToString();
+                                        if (!string.IsNullOrEmpty(dcHost)) dcs.Add(dcHost);
+                                    }
+                                    if (rootDse.Properties["defaultNamingContext"] != null && rootDse.Properties["defaultNamingContext"].Count > 0)
+                                    {
+                                        string nc = rootDse.Properties["defaultNamingContext"][0].ToString();
+                                        if (nc.IndexOf("DC=", StringComparison.OrdinalIgnoreCase) >= 0)
                                         {
-                                            string ipKey = a.ToString();
-                                            if (!_ptrCache.ContainsKey(ipKey))
+                                            List<string> dcParts = new List<string>();
+                                            string[] segments = nc.Split(',');
+                                            for (int i = 0; i < segments.Length; i++)
                                             {
-                                                _ptrCache[ipKey] = dcHost;
+                                                if (segments[i].StartsWith("DC=", StringComparison.OrdinalIgnoreCase))
+                                                    dcParts.Add(segments[i].Substring(3));
                                             }
+                                            if (dcParts.Count > 0) domainName = string.Join(".", dcParts.ToArray());
                                         }
                                     }
                                 }
                             }
                             catch { }
-                        });
 
-                        // 2. Query Currently Locked Accounts via LDAP
+                            if (dcs.Count == 0)
+                            {
+                                try
+                                {
+                                    IPHostEntry hostEntry = Dns.GetHostEntry(customDomain);
+                                    if (hostEntry != null && !string.IsNullOrEmpty(hostEntry.HostName))
+                                    {
+                                        dcs.Add(hostEntry.HostName);
+                                    }
+                                    else
+                                    {
+                                        dcs.Add(customDomain);
+                                    }
+                                }
+                                catch
+                                {
+                                    dcs.Add(customDomain);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
                         try
                         {
-                            using (DirectorySearcher searcher = CreateDirectorySearcher(domainName))
+                            using (Domain currentDomain = Domain.GetCurrentDomain())
+                            {
+                                domainName = currentDomain.Name;
+                                try
+                                {
+                                    using (DomainController pdc = currentDomain.PdcRoleOwner)
+                                    {
+                                        if (pdc != null) pdcName = pdc.Name;
+                                    }
+                                }
+                                catch { }
+                                foreach (DomainController dc in currentDomain.DomainControllers)
+                                {
+                                    using (dc)
+                                    {
+                                        if (!dcs.Exists(existing => string.Equals(existing, dc.Name, StringComparison.OrdinalIgnoreCase)))
+                                            dcs.Add(dc.Name);
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            string logonServer = Environment.GetEnvironmentVariable("LOGONSERVER");
+                            if (!string.IsNullOrEmpty(logonServer))
+                            {
+                                dcs.Add(logonServer.TrimStart('\\'));
+                            }
+                            string userDomain = Environment.GetEnvironmentVariable("USERDNSDOMAIN");
+                            if (!string.IsNullOrEmpty(userDomain)) domainName = userDomain;
+                        }
+                    }
+
+                    // Order PDC Emulator first so authoritative lockouts/unlocks are scanned first
+                    if (!string.IsNullOrEmpty(pdcName))
+                    {
+                        int pdcIdx = dcs.FindIndex(d => string.Equals(d, pdcName, StringComparison.OrdinalIgnoreCase));
+                        if (pdcIdx > 0)
+                        {
+                            string pdcEntry = dcs[pdcIdx];
+                            dcs.RemoveAt(pdcIdx);
+                            dcs.Insert(0, pdcEntry);
+                        }
+                        else if (pdcIdx < 0)
+                        {
+                            dcs.Insert(0, pdcName);
+                        }
+                    }
+
+                    if (dcs.Count == 0)
+                    {
+                        errorMsg = "No Active Directory Domain Controllers could be contacted. Verify network, VPN, or credentials.";
+                    }
+                    else
+                    {
+                        // Prefer PDC Emulator for authoritative lockoutTime / badPwdCount / badPasswordTime reads
+                        ldapTarget = !string.IsNullOrEmpty(pdcName) ? pdcName : (!string.IsNullOrEmpty(domainName) && !domainName.Equals("Unknown", StringComparison.OrdinalIgnoreCase) ? domainName : dcs[0]);
+
+                        // Fetch Domain Lockout & Password Policy (single LDAP read on domain root)
+                        domainPolicy = FetchDomainPolicy(ldapTarget);
+
+                        // 2. Query Currently Locked Accounts via LDAP
+                        // CRITICAL: Check IsAccountLocked so accounts whose lockout duration expired are NOT marked as currently locked!
+                        try
+                        {
+                            using (DirectoryEntry root = CreateLdapRootEntry(ldapTarget))
+                            using (DirectorySearcher searcher = new DirectorySearcher(root))
                             {
                                 searcher.Filter = "(&(objectCategory=person)(objectClass=user)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(lockoutTime>=1))";
                                 searcher.PageSize = 500;
                                 searcher.PropertiesToLoad.AddRange(new string[] {
                                     "samaccountname", "displayname", "userprincipalname", "mail",
                                     "department", "title", "useraccountcontrol", "badpwdcount",
-                                    "lastbadpasswordattempt", "pwdlastset", "lockouttime",
-                                    "lastlogontimestamp", "accountexpires", "memberof", "msds-resultantpso"
+                                    "badpasswordtime", "pwdlastset", "lockouttime",
+                                    "lastlogontimestamp", "accountexpires", "memberof",
+                                    "msds-resultantpso", "msds-userpasswordexpirytimecomputed"
                                 });
 
                                 using (SearchResultCollection results = searcher.FindAll())
@@ -1893,7 +1897,7 @@ namespace DomainLockoutHelper
 
                                         int uac = res.Properties["useraccountcontrol"].Count > 0 ? Convert.ToInt32(res.Properties["useraccountcontrol"][0]) : 0;
                                         bool isDisabled = (uac & 2) != 0;
-                                        if (isDisabled) continue;
+                                        if (isDisabled) continue; // Safety check: skip disabled accounts!
 
                                         int badPwd = res.Properties["badpwdcount"].Count > 0 ? Convert.ToInt32(res.Properties["badpwdcount"][0]) : 0;
 
@@ -1901,24 +1905,24 @@ namespace DomainLockoutHelper
                                         {
                                             disabledAccountCache[sam] = false;
 
+                                            // CRITICAL: ADSI check to verify if the account is ACTUALLY locked right now
                                             bool isActivelyLocked = false;
                                             try
                                             {
                                                 using (DirectoryEntry de = GetDirectoryEntryFromPath(res.Path))
                                                 {
-                                                    isActivelyLocked = (bool)de.InvokeGet("IsAccountLocked");
+                                                    object lockedObj = de.InvokeGet("IsAccountLocked");
+                                                    if (lockedObj is bool) isActivelyLocked = (bool)lockedObj;
                                                 }
                                             }
                                             catch
                                             {
                                                 try
                                                 {
-                                                    using (PrincipalContext pctx = CreatePrincipalContext(domainName))
+                                                    using (PrincipalContext pctx = CreatePrincipalContext(ldapTarget))
+                                                    using (UserPrincipal up = UserPrincipal.FindByIdentity(pctx, sam))
                                                     {
-                                                        using (UserPrincipal up = UserPrincipal.FindByIdentity(pctx, sam))
-                                                        {
-                                                            if (up != null) isActivelyLocked = up.IsAccountLockedOut();
-                                                        }
+                                                        if (up != null) isActivelyLocked = up.IsAccountLockedOut();
                                                     }
                                                 }
                                                 catch { isActivelyLocked = false; }
@@ -1944,9 +1948,17 @@ namespace DomainLockoutHelper
                                                 if (ft == 0) uRec.MustChangePasswordAtNextLogon = true;
                                                 else { try { uRec.PasswordLastSet = DateTime.FromFileTime(ft); } catch { } }
                                             }
-                                            if (res.Properties.Contains("lastbadpasswordattempt") && res.Properties["lastbadpasswordattempt"].Count > 0)
+                                            if (res.Properties.Contains("msds-userpasswordexpirytimecomputed") && res.Properties["msds-userpasswordexpirytimecomputed"].Count > 0)
                                             {
-                                                long ft = GetInt64FromLargeInt(res.Properties["lastbadpasswordattempt"][0]);
+                                                long ft = GetInt64FromLargeInt(res.Properties["msds-userpasswordexpirytimecomputed"][0]);
+                                                if (ft > 0 && ft != 9223372036854775807L && ft != 0x7FFFFFFFFFFFFFFFL)
+                                                {
+                                                    try { uRec.PasswordExpires = DateTime.FromFileTime(ft); } catch { }
+                                                }
+                                            }
+                                            if (res.Properties.Contains("badpasswordtime") && res.Properties["badpasswordtime"].Count > 0)
+                                            {
+                                                long ft = GetInt64FromLargeInt(res.Properties["badpasswordtime"][0]);
                                                 if (ft > 0) { try { uRec.LastBadPasswordAttempt = DateTime.FromFileTime(ft); } catch { } }
                                             }
                                             if (res.Properties.Contains("lastlogontimestamp") && res.Properties["lastlogontimestamp"].Count > 0)
@@ -1972,7 +1984,6 @@ namespace DomainLockoutHelper
                                                     }
                                                 }
                                             }
-
                                             if (res.Properties.Contains("msds-resultantpso") && res.Properties["msds-resultantpso"].Count > 0)
                                             {
                                                 string psoStr = res.Properties["msds-resultantpso"][0].ToString();
@@ -1998,79 +2009,93 @@ namespace DomainLockoutHelper
                         }
                         catch (Exception ex)
                         {
-                            Debug.WriteLine("LDAP query error: " + ex.Message);
+                            errorMsg = "LDAP query error: " + ex.Message;
+                            Debug.WriteLine(errorMsg);
                         }
 
-                        // 3. Bounded parallel scan of Event 4740 / 4767 across Domain Controllers
+                        // 3. Scan Event 4740 (Account Lockout) and 4767 (Unlock) across DCs in bounded parallel (max 4), NEWEST FIRST
                         Dictionary<string, List<LockoutEventItem>> eventMap = new Dictionary<string, List<LockoutEventItem>>(StringComparer.OrdinalIgnoreCase);
                         object eventMapLock = new object();
+                        object errLock = new object();
                         long windowMs = (long)windowDays * 86400000L;
+                        string query = string.Format("*[System[((EventID=4740 or EventID=4767)) and TimeCreated[timediff(@SystemTime) <= {0}]]]", windowMs);
                         int completedDcs = 0;
                         int totalDcs = dcs.Count;
-                        string queryStr = string.Format("*[System[((EventID=4740 or EventID=4767)) and TimeCreated[timediff(@SystemTime) <= {0}]]]", windowMs);
 
-                        AppDomainHelper.RunBoundedParallel(dcs, 4, delegate(string dc)
+                        RunBoundedParallel(dcs, 4, delegate(string dc)
                         {
                             if (this.IsDisposed || scanSeq != _scanLoadSeq) return;
                             try
                             {
-                                EventLogQuery elq = new EventLogQuery("Security", PathType.LogName, queryStr);
-                                elq.Session = CreateEventLogSession(dc);
-
-                                using (EventLogReader reader = new EventLogReader(elq))
+                                EventLogQuery elq = new EventLogQuery("Security", PathType.LogName, query);
+                                elq.ReverseDirection = true;
+                                using (EventLogSession elSession = CreateEventLogSession(dc, domainName))
                                 {
-                                    EventRecord record;
-                                    int count = 0;
-                                    while ((record = reader.ReadEvent()) != null && count < 800)
+                                    elq.Session = elSession;
+                                    Stopwatch dcSw = Stopwatch.StartNew();
+
+                                    using (EventLogReader reader = new EventLogReader(elq))
                                     {
-                                        count++;
-                                        int eventId = record.Id;
-                                        string rawUser = null;
-                                        string caller = null;
-                                        string unlockedBy = null;
-
-                                        if (eventId == 4767)
+                                        EventRecord record;
+                                        int count = 0;
+                                        while (count < 800 && (record = reader.ReadEvent(TimeSpan.FromSeconds(3))) != null)
                                         {
-                                            if (record.Properties.Count > 0 && record.Properties[0].Value != null)
-                                                rawUser = record.Properties[0].Value.ToString();
-
-                                            string subUser = (record.Properties.Count > 4 && record.Properties[4].Value != null) ? record.Properties[4].Value.ToString() : null;
-                                            string subDomain = (record.Properties.Count > 5 && record.Properties[5].Value != null) ? record.Properties[5].Value.ToString() : null;
-                                            if (!string.IsNullOrEmpty(subUser))
+                                            using (record)
                                             {
-                                                unlockedBy = !string.IsNullOrEmpty(subDomain) ? subDomain + "\\" + subUser : subUser;
-                                            }
-                                        }
-                                        else
-                                        {
-                                            if (record.Properties.Count > 0 && record.Properties[0].Value != null)
-                                                rawUser = record.Properties[0].Value.ToString();
-                                            if (record.Properties.Count > 1 && record.Properties[1].Value != null)
-                                                caller = record.Properties[1].Value.ToString();
-                                        }
+                                                if (dcSw.ElapsedMilliseconds > 15000) break;
+                                                count++;
+                                                int eventId = record.Id;
+                                                string rawUser = null;
+                                                string caller = null;
+                                                string unlockedBy = null;
 
-                                        if (!string.IsNullOrEmpty(rawUser))
-                                        {
-                                            string cleanUser = NormalizeAccount(rawUser);
-                                            if (string.Equals(cleanUser, "SYSTEM", StringComparison.OrdinalIgnoreCase) ||
-                                                string.Equals(cleanUser, "ANONYMOUS LOGON", StringComparison.OrdinalIgnoreCase))
-                                                continue;
+                                                if (eventId == 4767)
+                                                {
+                                                    // Event 4767: Prop 0 TargetUserName, Prop 1 TargetDomainName, Prop 4 SubjectUserName, Prop 5 SubjectDomainName
+                                                    if (record.Properties.Count > 0 && record.Properties[0].Value != null)
+                                                        rawUser = record.Properties[0].Value.ToString();
 
-                                            LockoutEventItem item = new LockoutEventItem
-                                            {
-                                                TimeCreated = record.TimeCreated ?? DateTime.Now,
-                                                EventId = eventId,
-                                                CallerComputer = !string.IsNullOrEmpty(caller) ? NormalizeComputer(caller) : null,
-                                                UnlockedBy = unlockedBy,
-                                                DomainController = dc,
-                                                RecordId = record.RecordId ?? 0
-                                            };
+                                                    string subUser = (record.Properties.Count > 4 && record.Properties[4].Value != null) ? record.Properties[4].Value.ToString() : null;
+                                                    string subDomain = (record.Properties.Count > 5 && record.Properties[5].Value != null) ? record.Properties[5].Value.ToString() : null;
+                                                    if (!string.IsNullOrEmpty(subUser))
+                                                    {
+                                                        unlockedBy = !string.IsNullOrEmpty(subDomain) ? subDomain + "\\" + subUser : subUser;
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    // Event 4740: Prop 0 TargetUserName, Prop 1 TargetDomainName (Caller Computer Name)
+                                                    if (record.Properties.Count > 0 && record.Properties[0].Value != null)
+                                                        rawUser = record.Properties[0].Value.ToString();
+                                                    if (record.Properties.Count > 1 && record.Properties[1].Value != null)
+                                                        caller = record.Properties[1].Value.ToString();
+                                                }
 
-                                            lock (eventMapLock)
-                                            {
-                                                if (!eventMap.ContainsKey(cleanUser))
-                                                    eventMap[cleanUser] = new List<LockoutEventItem>();
-                                                eventMap[cleanUser].Add(item);
+                                                if (!string.IsNullOrEmpty(rawUser))
+                                                {
+                                                    string cleanUser = NormalizeAccount(rawUser);
+                                                    if (string.IsNullOrEmpty(cleanUser) ||
+                                                        string.Equals(cleanUser, "SYSTEM", StringComparison.OrdinalIgnoreCase) ||
+                                                        string.Equals(cleanUser, "ANONYMOUS LOGON", StringComparison.OrdinalIgnoreCase))
+                                                        continue;
+
+                                                    LockoutEventItem item = new LockoutEventItem
+                                                    {
+                                                        TimeCreated = record.TimeCreated ?? DateTime.Now,
+                                                        EventId = eventId,
+                                                        CallerComputer = !string.IsNullOrEmpty(caller) ? NormalizeComputer(caller) : null,
+                                                        UnlockedBy = unlockedBy,
+                                                        DomainController = dc,
+                                                        RecordId = record.RecordId ?? 0
+                                                    };
+
+                                                    lock (eventMapLock)
+                                                    {
+                                                        if (!eventMap.ContainsKey(cleanUser))
+                                                            eventMap[cleanUser] = new List<LockoutEventItem>();
+                                                        eventMap[cleanUser].Add(item);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2078,25 +2103,22 @@ namespace DomainLockoutHelper
                             }
                             catch (Exception ex)
                             {
+                                lock (errLock)
+                                {
+                                    eventLogErrors.Add(dc + ": " + ex.Message);
+                                }
                                 Debug.WriteLine("DC Event log error on " + dc + ": " + ex.Message);
                             }
                             finally
                             {
-                                int doneCount = Interlocked.Increment(ref completedDcs);
-                                if (!this.IsDisposed && scanSeq == _scanLoadSeq)
+                                int done = Interlocked.Increment(ref completedDcs);
+                                SafeBeginInvoke((Action)(() =>
                                 {
-                                    try
+                                    if (scanSeq == _scanLoadSeq && _isRefreshing)
                                     {
-                                        this.BeginInvoke((Action)(() =>
-                                        {
-                                            if (!this.IsDisposed && scanSeq == _scanLoadSeq)
-                                            {
-                                                _statusLabel.Text = string.Format("Scanning Security logs: {0} ({1}/{2} DCs)...", dc, doneCount, totalDcs);
-                                            }
-                                        }));
+                                        _statusLabel.Text = string.Format("Scanning Security logs: {0} ({1}/{2} DCs, {3}d window)...", dc, done, totalDcs, windowDays);
                                     }
-                                    catch { }
-                                }
+                                }));
                             }
                         });
 
@@ -2133,113 +2155,96 @@ namespace DomainLockoutHelper
                             }
                         }
 
-                        // Attach events to historical users (from LDAP expired lockouts)
-                        HashSet<string> histSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        foreach (UserRecord u in historicalUsers)
-                        {
-                            histSet.Add(u.SamAccountName);
-                            if (eventMap.ContainsKey(u.SamAccountName))
-                            {
-                                u.Events = eventMap[u.SamAccountName];
-                                u.EventCount = u.Events.Count;
-                                if (u.Events.Count > 0)
-                                {
-                                    u.LatestEventTime = u.Events[0].TimeCreated;
-                                    LockoutEventItem latestLock = u.Events.Find(e => !string.IsNullOrEmpty(e.CallerComputer));
-                                    if (latestLock != null)
-                                    {
-                                        u.LatestCaller = latestLock.CallerComputer;
-                                        u.LatestDC = latestLock.DomainController;
-                                    }
-                                    else
-                                    {
-                                        u.LatestCaller = u.Events[0].CallerComputer ?? "";
-                                        u.LatestDC = u.Events[0].DomainController;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Batch-fetch AD attributes for historical users in chunks of 25 (eliminates N+1 LDAP roundtrips)
-                        List<string> pendingSams = new List<string>();
+                        // Build historical list (users who had 4740/4767 events but are not currently locked)
+                        // CRITICAL: Filter out accounts that are currently disabled in Active Directory!
                         foreach (var kvp in eventMap)
                         {
-                            if (!currentSet.Contains(kvp.Key) && !histSet.Contains(kvp.Key) && !disabledAccountCache.ContainsKey(kvp.Key))
+                            string sam = kvp.Key;
+                            if (currentSet.Contains(sam)) continue;
+
+                            bool isDisabled = false;
+                            string histDisp = sam;
+                            string histUpn = sam;
+                            string histMail = "";
+                            string histDept = "";
+                            string histTitle = "";
+                            int histBadPwd = 0;
+                            DateTime? histPwdSet = null;
+                            DateTime? histPwdExpires = null;
+                            DateTime? histLastBad = null;
+                            DateTime? histLastLogon = null;
+                            DateTime? histExpires = null;
+                            bool histMustChange = false;
+                            bool histPwdNeverExp = false;
+                            List<string> histGroups = new List<string>();
+                            string histPSO = null;
+
+                            if (disabledAccountCache.ContainsKey(sam))
                             {
-                                pendingSams.Add(kvp.Key);
+                                isDisabled = disabledAccountCache[sam];
                             }
-                        }
-
-                        Dictionary<string, HistoricalAdInfo> histAdCache = new Dictionary<string, HistoricalAdInfo>(StringComparer.OrdinalIgnoreCase);
-                        string[] histProps = new string[] {
-                            "samaccountname", "displayname", "useraccountcontrol", "mail", "department", "title",
-                            "userprincipalname", "pwdlastset", "badpwdcount", "lastbadpasswordattempt",
-                            "lastlogontimestamp", "accountexpires", "memberof", "msds-resultantpso"
-                        };
-
-                        for (int offset = 0; offset < pendingSams.Count; offset += 25)
-                        {
-                            int chunkLen = Math.Min(25, pendingSams.Count - offset);
-                            StringBuilder orFilter = new StringBuilder("(&(objectCategory=person)(objectClass=user)(|");
-                            for (int k = 0; k < chunkLen; k++)
+                            else
                             {
-                                orFilter.Append("(samaccountname=");
-                                orFilter.Append(AppDomainHelper.EscapeLdapFilterValue(pendingSams[offset + k]));
-                                orFilter.Append(")");
-                            }
-                            orFilter.Append("))");
-
-                            try
-                            {
-                                using (DirectorySearcher searcher = CreateDirectorySearcher(domainName))
+                                try
                                 {
-                                    searcher.Filter = orFilter.ToString();
-                                    searcher.PageSize = 200;
-                                    searcher.PropertiesToLoad.AddRange(histProps);
-                                    using (SearchResultCollection batchRes = searcher.FindAll())
+                                    using (DirectoryEntry root = CreateLdapRootEntry(ldapTarget))
+                                    using (DirectorySearcher searcher = new DirectorySearcher(root))
                                     {
-                                        foreach (SearchResult sr in batchRes)
+                                        searcher.Filter = string.Format("(&(objectCategory=person)(objectClass=user)(samaccountname={0}))", EscapeLdapFilter(sam));
+                                        searcher.PropertiesToLoad.AddRange(new string[] {
+                                            "displayname", "useraccountcontrol", "mail", "department", "title",
+                                            "userprincipalname", "pwdlastset", "badpwdcount", "badpasswordtime",
+                                            "lastlogontimestamp", "accountexpires", "memberof",
+                                            "msds-resultantpso", "msds-userpasswordexpirytimecomputed"
+                                        });
+                                        SearchResult sr = searcher.FindOne();
+                                        if (sr != null)
                                         {
-                                            if (sr == null || !sr.Properties.Contains("samaccountname") || sr.Properties["samaccountname"].Count == 0)
-                                                continue;
-                                            string srSam = (string)sr.Properties["samaccountname"][0];
-                                            if (string.IsNullOrEmpty(srSam)) continue;
-
                                             int uac = sr.Properties["useraccountcontrol"].Count > 0 ? Convert.ToInt32(sr.Properties["useraccountcontrol"][0]) : 0;
-                                            bool srDisabled = (uac & 2) != 0;
-                                            disabledAccountCache[srSam] = srDisabled;
+                                            isDisabled = (uac & 2) != 0;
+                                            histPwdNeverExp = (uac & 0x10000) != 0;
 
-                                            HistoricalAdInfo info = new HistoricalAdInfo();
-                                            info.IsDisabled = srDisabled;
-                                            info.DisplayName = (sr.Properties.Contains("displayname") && sr.Properties["displayname"].Count > 0) ? (string)sr.Properties["displayname"][0] : srSam;
-                                            info.UserPrincipalName = (sr.Properties.Contains("userprincipalname") && sr.Properties["userprincipalname"].Count > 0) ? (string)sr.Properties["userprincipalname"][0] : srSam;
-                                            info.Email = (sr.Properties.Contains("mail") && sr.Properties["mail"].Count > 0) ? (string)sr.Properties["mail"][0] : "";
-                                            info.Department = (sr.Properties.Contains("department") && sr.Properties["department"].Count > 0) ? (string)sr.Properties["department"][0] : "";
-                                            info.Title = (sr.Properties.Contains("title") && sr.Properties["title"].Count > 0) ? (string)sr.Properties["title"][0] : "";
-                                            info.BadPwdCount = (sr.Properties.Contains("badpwdcount") && sr.Properties["badpwdcount"].Count > 0) ? Convert.ToInt32(sr.Properties["badpwdcount"][0]) : 0;
-                                            info.PasswordNeverExpires = (uac & 0x10000) != 0;
-                                            info.MemberOfGroups = new List<string>();
+                                            if (sr.Properties.Contains("displayname") && sr.Properties["displayname"].Count > 0)
+                                                histDisp = (string)sr.Properties["displayname"][0];
+                                            if (sr.Properties.Contains("userprincipalname") && sr.Properties["userprincipalname"].Count > 0)
+                                                histUpn = (string)sr.Properties["userprincipalname"][0];
+                                            if (sr.Properties.Contains("mail") && sr.Properties["mail"].Count > 0)
+                                                histMail = (string)sr.Properties["mail"][0];
+                                            if (sr.Properties.Contains("department") && sr.Properties["department"].Count > 0)
+                                                histDept = (string)sr.Properties["department"][0];
+                                            if (sr.Properties.Contains("title") && sr.Properties["title"].Count > 0)
+                                                histTitle = (string)sr.Properties["title"][0];
+                                            if (sr.Properties.Contains("badpwdcount") && sr.Properties["badpwdcount"].Count > 0)
+                                                histBadPwd = Convert.ToInt32(sr.Properties["badpwdcount"][0]);
 
                                             if (sr.Properties.Contains("pwdlastset") && sr.Properties["pwdlastset"].Count > 0)
                                             {
                                                 long ft = GetInt64FromLargeInt(sr.Properties["pwdlastset"][0]);
-                                                if (ft == 0) info.MustChangeAtNextLogon = true;
-                                                else { try { info.PasswordLastSet = DateTime.FromFileTime(ft); } catch { } }
+                                                if (ft == 0) histMustChange = true;
+                                                else { try { histPwdSet = DateTime.FromFileTime(ft); } catch { } }
                                             }
-                                            if (sr.Properties.Contains("lastbadpasswordattempt") && sr.Properties["lastbadpasswordattempt"].Count > 0)
+                                            if (sr.Properties.Contains("msds-userpasswordexpirytimecomputed") && sr.Properties["msds-userpasswordexpirytimecomputed"].Count > 0)
                                             {
-                                                long ft = GetInt64FromLargeInt(sr.Properties["lastbadpasswordattempt"][0]);
-                                                if (ft > 0) { try { info.LastBadPasswordAttempt = DateTime.FromFileTime(ft); } catch { } }
+                                                long ft = GetInt64FromLargeInt(sr.Properties["msds-userpasswordexpirytimecomputed"][0]);
+                                                if (ft > 0 && ft != 9223372036854775807L && ft != 0x7FFFFFFFFFFFFFFFL)
+                                                {
+                                                    try { histPwdExpires = DateTime.FromFileTime(ft); } catch { }
+                                                }
+                                            }
+                                            if (sr.Properties.Contains("badpasswordtime") && sr.Properties["badpasswordtime"].Count > 0)
+                                            {
+                                                long ft = GetInt64FromLargeInt(sr.Properties["badpasswordtime"][0]);
+                                                if (ft > 0) { try { histLastBad = DateTime.FromFileTime(ft); } catch { } }
                                             }
                                             if (sr.Properties.Contains("lastlogontimestamp") && sr.Properties["lastlogontimestamp"].Count > 0)
                                             {
                                                 long ft = GetInt64FromLargeInt(sr.Properties["lastlogontimestamp"][0]);
-                                                if (ft > 0) { try { info.LastLogonTimestamp = DateTime.FromFileTime(ft); } catch { } }
+                                                if (ft > 0) { try { histLastLogon = DateTime.FromFileTime(ft); } catch { } }
                                             }
                                             if (sr.Properties.Contains("accountexpires") && sr.Properties["accountexpires"].Count > 0)
                                             {
                                                 long ft = GetInt64FromLargeInt(sr.Properties["accountexpires"][0]);
-                                                if (ft > 0 && ft != 9223372036854775807L && ft != 0x7FFFFFFFFFFFFFFFL) { try { info.AccountExpires = DateTime.FromFileTime(ft); } catch { } }
+                                                if (ft > 0 && ft != 9223372036854775807L && ft != 0x7FFFFFFFFFFFFFFFL) { try { histExpires = DateTime.FromFileTime(ft); } catch { } }
                                             }
                                             if (sr.Properties.Contains("memberof"))
                                             {
@@ -2250,7 +2255,7 @@ namespace DomainLockoutHelper
                                                     {
                                                         int commaIdx = grpStr.IndexOf(',');
                                                         string grpName = commaIdx > 3 ? grpStr.Substring(3, commaIdx - 3) : grpStr.Substring(3);
-                                                        info.MemberOfGroups.Add(grpName);
+                                                        histGroups.Add(grpName);
                                                     }
                                                 }
                                             }
@@ -2260,33 +2265,21 @@ namespace DomainLockoutHelper
                                                 if (psoStr.StartsWith("CN=", StringComparison.OrdinalIgnoreCase))
                                                 {
                                                     int commaIdx = psoStr.IndexOf(',');
-                                                    info.ResultantPSO = commaIdx > 3 ? psoStr.Substring(3, commaIdx - 3) : psoStr.Substring(3);
+                                                    histPSO = commaIdx > 3 ? psoStr.Substring(3, commaIdx - 3) : psoStr.Substring(3);
                                                 }
                                                 else
                                                 {
-                                                    info.ResultantPSO = psoStr;
+                                                    histPSO = psoStr;
                                                 }
                                             }
-
-                                            histAdCache[srSam] = info;
                                         }
                                     }
                                 }
+                                catch { }
+                                disabledAccountCache[sam] = isDisabled;
                             }
-                            catch { }
-                        }
 
-                        // Build historical list (excluding disabled accounts in AD)
-                        foreach (var kvp in eventMap)
-                        {
-                            string sam = kvp.Key;
-                            if (currentSet.Contains(sam) || histSet.Contains(sam)) continue;
-
-                            bool isDisabled = disabledAccountCache.ContainsKey(sam) && disabledAccountCache[sam];
-                            if (isDisabled) continue;
-
-                            HistoricalAdInfo info = histAdCache.ContainsKey(sam) ? histAdCache[sam] : null;
-                            if (info != null && info.IsDisabled) continue;
+                            if (isDisabled) continue; // SKIP DISABLED USERS FROM HISTORICAL LIST!
 
                             LockoutEventItem histLock = kvp.Value.Find(e => !string.IsNullOrEmpty(e.CallerComputer));
                             string histCaller = histLock != null ? histLock.CallerComputer : (kvp.Value.Count > 0 ? (kvp.Value[0].CallerComputer ?? "") : "");
@@ -2295,22 +2288,23 @@ namespace DomainLockoutHelper
                             historicalUsers.Add(new UserRecord
                             {
                                 SamAccountName = sam,
-                                DisplayName = info != null ? info.DisplayName : sam,
-                                UserPrincipalName = info != null ? info.UserPrincipalName : sam,
-                                EmailAddress = info != null ? info.Email : "",
-                                Department = info != null ? info.Department : "",
-                                Title = info != null ? info.Title : "",
+                                DisplayName = histDisp,
+                                UserPrincipalName = histUpn,
+                                EmailAddress = histMail,
+                                Department = histDept,
+                                Title = histTitle,
                                 Enabled = true,
                                 IsCurrentlyLocked = false,
-                                BadPasswordCount = info != null ? info.BadPwdCount : 0,
-                                PasswordLastSet = info != null ? info.PasswordLastSet : null,
-                                LastBadPasswordAttempt = info != null ? info.LastBadPasswordAttempt : null,
-                                LastLogonTimestamp = info != null ? info.LastLogonTimestamp : null,
-                                AccountExpires = info != null ? info.AccountExpires : null,
-                                MustChangePasswordAtNextLogon = info != null && info.MustChangeAtNextLogon,
-                                PasswordNeverExpires = info != null && info.PasswordNeverExpires,
-                                MemberOfGroups = info != null && info.MemberOfGroups != null ? info.MemberOfGroups : new List<string>(),
-                                ResultantPSO = info != null ? info.ResultantPSO : null,
+                                BadPasswordCount = histBadPwd,
+                                PasswordLastSet = histPwdSet,
+                                PasswordExpires = histPwdExpires,
+                                LastBadPasswordAttempt = histLastBad,
+                                LastLogonTimestamp = histLastLogon,
+                                AccountExpires = histExpires,
+                                MustChangePasswordAtNextLogon = histMustChange,
+                                PasswordNeverExpires = histPwdNeverExp,
+                                MemberOfGroups = histGroups,
+                                ResultantPSO = histPSO,
                                 Events = kvp.Value,
                                 EventCount = kvp.Value.Count,
                                 LatestEventTime = kvp.Value.Count > 0 ? (DateTime?)kvp.Value[0].TimeCreated : null,
@@ -2319,7 +2313,7 @@ namespace DomainLockoutHelper
                             });
                         }
 
-                        // Enforce: ONLY include historical users that have > 0 recent lockout events!
+                        // Enforce: ONLY include historical users that have > 0 recent lockout/unlock events!
                         historicalUsers.RemoveAll(u => u.Events == null || u.Events.Count == 0);
                         historicalUsers.Sort((a, b) => Nullable.Compare(b.LatestEventTime, a.LatestEventTime));
                     }
@@ -2329,49 +2323,64 @@ namespace DomainLockoutHelper
                     errorMsg = ex.Message;
                 }
 
-                if (this.IsDisposed) return;
-                try
+                // Update UI on main thread
+                SafeBeginInvoke((Action)(() =>
                 {
-                    this.BeginInvoke((Action)(() =>
+                    _isRefreshing = false;
+                    _btnRefreshLockouts.Enabled = true;
+                    if (_btnQuickRefresh != null) _btnQuickRefresh.Enabled = true;
+                    _progressBar.Visible = false;
+                    _discoveredDCs = dcs;
+                    _domainName = domainName;
+                    _pdcName = pdcName;
+                    _domainPolicy = domainPolicy;
+
+                    string pdcSuffix = !string.IsNullOrEmpty(pdcName) ? (", PDC: " + pdcName) : "";
+                    _domainInfoLabel.Text = string.Format("Domain: {0} ({1} DCs{2})", domainName, dcs.Count, pdcSuffix);
+
+                    if (errorMsg != null && dcs.Count == 0)
                     {
-                        if (this.IsDisposed || scanSeq != _scanLoadSeq) return;
+                        _statusLabel.Text = "Notice: " + errorMsg + " (No domain controllers could be contacted)";
+                        DialogResult promptChoice = MessageBox.Show(
+                            "Could not contact an Active Directory Domain Controller for the local computer.\r\n\r\n" +
+                            "If this machine is not domain-joined or is running on a remote/home network, you can switch domains and specify custom credentials.\r\n\r\n" +
+                            "Would you like to specify a target domain and credentials now?",
+                            "Domain Connection Notice",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question);
 
-                        if (_btnRefreshLockouts != null) _btnRefreshLockouts.Enabled = true;
-                        if (_btnQuickRefresh != null) _btnQuickRefresh.Enabled = true;
-                        if (_cboScanWindow != null) _cboScanWindow.Enabled = true;
-
-                        _isScanBusy = false;
-                        UpdateProgressBarVisibility();
-
-                        _discoveredDCs = dcs;
-                        _domainName = domainName;
-
-                        _domainInfoLabel.Text = string.Format("Domain: {0} ({1} DCs online)", domainName, dcs.Count);
-
-                        if (errorMsg != null && dcs.Count == 0)
+                        if (promptChoice == DialogResult.Yes)
                         {
-                            _statusLabel.Text = "Notice: " + errorMsg;
-                            UpdateAuthModeStatusLabel();
-                            MessageBox.Show(
-                                this,
-                                "Could not contact an Active Directory Domain Controller for the local computer.\r\n\r\n" +
-                                "Account Lockout Helper (Domain-Joined Edition) uses native Integrated Windows Authentication on domain-joined machines.\r\n\r\n" +
-                                "If this computer is not domain-joined or you need to authenticate to another domain with custom credentials, use AccountLockoutHelper-MultiDomain.exe.",
-                                "Domain Connection Notice",
-                                MessageBoxButtons.OK,
-                                MessageBoxIcon.Information);
-                            return;
+                            SwitchDomainClick(null, null);
                         }
+                        return;
+                    }
 
-                        _currentLockedUsers = lockedUsers;
-                        _historicalUsers = historicalUsers;
-                        PopulateAccountLists();
+                    _currentLockedUsers = lockedUsers;
+                    _historicalUsers = historicalUsers;
+                    PopulateAccountLists(null);
 
-                        _statusLabel.Text = string.Format("Logs pulled ({0}d). Currently locked: {1} | Historically locked: {2}. Click an account to load caller computers and forensics.", windowDays, lockedUsers.Count, historicalUsers.Count);
-                        _countsLabel.Text = string.Format("Locked: {0}  |  Historical: {1}", lockedUsers.Count, historicalUsers.Count);
-                    }));
-                }
-                catch { }
+                    if (eventLogErrors.Count > 0 && dcs.Count > 0 && eventLogErrors.Count == dcs.Count)
+                    {
+                        _statusLabel.Text = string.Format("Scan finished with Event Log warning (0/{0} DCs readable: {1}). Locked: {2} | Historical: {3} ({4}d window).",
+                            dcs.Count, eventLogErrors[0], lockedUsers.Count, historicalUsers.Count, windowDays);
+                    }
+                    else if (eventLogErrors.Count > 0)
+                    {
+                        _statusLabel.Text = string.Format("Scan complete ({0} DC event log warning(s)). Locked: {1} | Historical: {2} ({3}d window).",
+                            eventLogErrors.Count, lockedUsers.Count, historicalUsers.Count, windowDays);
+                    }
+                    else if (!string.IsNullOrEmpty(errorMsg))
+                    {
+                        _statusLabel.Text = string.Format("Scan complete with notice: {0} | Locked: {1} | Historical: {2} ({3}d window).",
+                            errorMsg, lockedUsers.Count, historicalUsers.Count, windowDays);
+                    }
+                    else
+                    {
+                        _statusLabel.Text = string.Format("Scan complete ({0}d window). Currently locked: {1} active users | Historically locked: {2} active users.",
+                            windowDays, lockedUsers.Count, historicalUsers.Count);
+                    }
+                }));
             });
         }
 
@@ -2385,160 +2394,105 @@ namespace DomainLockoutHelper
             return false;
         }
 
-        private void PopulateAccountLists(string preserveSam = null)
+        private void PopulateAccountLists(UserRecord selectUser)
         {
             string filterLower = (_txtAccountFilter != null && !string.IsNullOrEmpty(_txtAccountFilter.Text))
                 ? _txtAccountFilter.Text.Trim().ToLowerInvariant()
                 : "";
 
-            _lstCurrentAccounts.SelectedIndexChanged -= AccountSelectionChanged;
-            _lstHistoricalAccounts.SelectedIndexChanged -= AccountSelectionChanged;
-
-            _lstCurrentAccounts.BeginUpdate();
-            _lstCurrentAccounts.Items.Clear();
-            foreach (var u in _currentLockedUsers)
+            _suppressAccountSelection = true;
+            try
             {
-                if (MatchesAccountFilter(u, filterLower))
+                _lstCurrentAccounts.BeginUpdate();
+                _lstCurrentAccounts.Items.Clear();
+                foreach (var u in _currentLockedUsers)
                 {
-                    _lstCurrentAccounts.Items.Add(u);
-                }
-            }
-            _lstCurrentAccounts.EndUpdate();
-
-            _lstHistoricalAccounts.BeginUpdate();
-            _lstHistoricalAccounts.Items.Clear();
-            foreach (var u in _historicalUsers)
-            {
-                if (MatchesAccountFilter(u, filterLower))
-                {
-                    _lstHistoricalAccounts.Items.Add(u);
-                }
-            }
-            _lstHistoricalAccounts.EndUpdate();
-
-            UserRecord preservedRecord = null;
-            if (!string.IsNullOrEmpty(preserveSam))
-            {
-                for (int i = 0; i < _lstCurrentAccounts.Items.Count; i++)
-                {
-                    UserRecord cand = _lstCurrentAccounts.Items[i] as UserRecord;
-                    if (cand != null && string.Equals(cand.SamAccountName, preserveSam, StringComparison.OrdinalIgnoreCase))
+                    if (MatchesAccountFilter(u, filterLower))
                     {
-                        _lstCurrentAccounts.SelectedIndex = i;
-                        preservedRecord = cand;
-                        break;
+                        _lstCurrentAccounts.Items.Add(u);
                     }
                 }
-                if (preservedRecord == null)
+                _lstCurrentAccounts.EndUpdate();
+
+                _lstHistoricalAccounts.BeginUpdate();
+                _lstHistoricalAccounts.Items.Clear();
+                foreach (var u in _historicalUsers)
                 {
-                    for (int i = 0; i < _lstHistoricalAccounts.Items.Count; i++)
+                    if (MatchesAccountFilter(u, filterLower))
                     {
-                        UserRecord cand = _lstHistoricalAccounts.Items[i] as UserRecord;
-                        if (cand != null && string.Equals(cand.SamAccountName, preserveSam, StringComparison.OrdinalIgnoreCase))
-                        {
-                            _lstHistoricalAccounts.SelectedIndex = i;
-                            preservedRecord = cand;
-                            break;
-                        }
+                        _lstHistoricalAccounts.Items.Add(u);
                     }
                 }
+                _lstHistoricalAccounts.EndUpdate();
+            }
+            finally
+            {
+                _suppressAccountSelection = false;
             }
 
-            _lstCurrentAccounts.SelectedIndexChanged += AccountSelectionChanged;
-            _lstHistoricalAccounts.SelectedIndexChanged += AccountSelectionChanged;
-
-            if (preservedRecord != null)
+            if (_countsLabel != null)
             {
-                _selectedUser = preservedRecord;
-                _btnUnlock.Enabled = preservedRecord.IsCurrentlyLocked;
-                _btnResetPassword.Enabled = true;
-
-                HashSet<string> preservedCallers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (object obj in _lstCallerComputers.Items)
+                if (!string.IsNullOrEmpty(filterLower))
                 {
-                    CallerComputerItem ci = obj as CallerComputerItem;
-                    if (ci != null && !string.IsNullOrEmpty(ci.ComputerName)) preservedCallers.Add(ci.ComputerName);
-                }
-                foreach (object obj in _lstNotableIPs.Items)
-                {
-                    CallerComputerItem ii = obj as CallerComputerItem;
-                    if (ii != null && !string.IsNullOrEmpty(ii.ComputerName)) preservedCallers.Add(ii.ComputerName);
-                }
-                RenderAccountDetails(preservedRecord, preservedCallers);
-                return;
-            }
-
-            _selectedUser = null;
-            _selectedComputer = null;
-            _selectedSession = null;
-            _accountLoadSeq++;
-            _quserLoadSeq++;
-            _isAccountBusy = false;
-            _isQuserBusy = false;
-            UpdateProgressBarVisibility();
-
-            _lstCallerComputers.Items.Clear();
-            _lstNotableIPs.Items.Clear();
-            _lvSessions.Items.Clear();
-            _btnUnlock.Enabled = false;
-            _btnResetPassword.Enabled = false;
-            _btnLogoffUser.Enabled = false;
-            _btnRebootComputer.Enabled = false;
-
-            if (_currentLockedUsers.Count > 0 || _historicalUsers.Count > 0)
-            {
-                if (_lstCurrentAccounts.Items.Count == 0 && _lstHistoricalAccounts.Items.Count == 0 && !string.IsNullOrEmpty(filterLower))
-                {
-                    _rtbAccountDetails.Text = string.Format("No accounts match filter '{0}'. Clear the filter box above to see all accounts.", _txtAccountFilter.Text.Trim());
+                    _countsLabel.Text = string.Format("Locked: {0}/{1}  |  Historical: {2}/{3}",
+                        _lstCurrentAccounts.Items.Count, _currentLockedUsers.Count,
+                        _lstHistoricalAccounts.Items.Count, _historicalUsers.Count);
                 }
                 else
                 {
-                    _rtbAccountDetails.Text = "Domain lockout logs have been pulled.\r\n\r\nClick an account in the lists above to pull targeted forensics (4625, 4771, 4624) and load its caller computers / notable client IPs.";
+                    _countsLabel.Text = string.Format("Locked: {0}  |  Historical: {1}",
+                        _currentLockedUsers.Count, _historicalUsers.Count);
                 }
+            }
+
+            if (selectUser != null)
+            {
+                int curIdx = _lstCurrentAccounts.Items.IndexOf(selectUser);
+                if (curIdx >= 0)
+                {
+                    _lstCurrentAccounts.SelectedIndex = curIdx;
+                    return;
+                }
+                int histIdx = _lstHistoricalAccounts.Items.IndexOf(selectUser);
+                if (histIdx >= 0)
+                {
+                    _lstHistoricalAccounts.SelectedIndex = histIdx;
+                    return;
+                }
+            }
+
+            if (_lstCurrentAccounts.Items.Count > 0)
+            {
+                _lstCurrentAccounts.SelectedIndex = 0;
+            }
+            else if (_lstHistoricalAccounts.Items.Count > 0 && !string.IsNullOrEmpty(filterLower))
+            {
+                _lstHistoricalAccounts.SelectedIndex = 0;
             }
             else
             {
-                _rtbAccountDetails.Text = "No currently locked or recent historical lockout accounts were found across the domain.";
-            }
-            _rtbComputerDetails.Text = "Select an account on the left, then click a caller computer or notable IP above to inspect its Active Directory record and run QUSER.";
-        }
-
-        private string ResolvePtrWithTimeout(string ipString, int timeoutMs)
-        {
-            if (string.IsNullOrEmpty(ipString)) return null;
-            lock (_ptrCacheLock)
-            {
-                string cached;
-                if (_ptrCache.TryGetValue(ipString, out cached))
+                _selectedUser = null;
+                _selectedComputer = null;
+                _selectedSession = null;
+                _btnUnlock.Enabled = false;
+                _btnResetPassword.Enabled = false;
+                _btnRebootComputer.Enabled = false;
+                _btnLogoffUser.Enabled = false;
+                _lstCallerComputers.Items.Clear();
+                _lstNotableIPs.Items.Clear();
+                _lvSessions.Items.Clear();
+                if (!string.IsNullOrEmpty(filterLower))
                 {
-                    return cached;
+                    _rtbAccountDetails.Text = string.Format("No accounts match filter '{0}'. Clear the filter to view all discovered accounts.", _txtAccountFilter.Text.Trim());
                 }
-            }
-
-            string resolved = null;
-            try
-            {
-                IPAddress addr;
-                if (IPAddress.TryParse(ipString, out addr))
+                else
                 {
-                    IAsyncResult ar = Dns.BeginGetHostEntry(addr, null, null);
-                    if (ar.AsyncWaitHandle.WaitOne(timeoutMs))
-                    {
-                        IPHostEntry entry = Dns.EndGetHostEntry(ar);
-                        if (entry != null && !string.IsNullOrEmpty(entry.HostName))
-                        {
-                            resolved = entry.HostName;
-                        }
-                    }
+                    _rtbAccountDetails.Text = _historicalUsers.Count > 0
+                        ? "No accounts are currently locked out. Select a user in 'Previously Locked Out' to investigate historical lockouts."
+                        : "No currently locked or recent historical lockout accounts found.";
                 }
+                _rtbComputerDetails.Text = "Select an account, then choose a caller computer or notable IP to inspect its Active Directory record and network status.";
             }
-            catch { }
-
-            lock (_ptrCacheLock)
-            {
-                _ptrCache[ipString] = resolved;
-            }
-            return resolved;
         }
 
         // -------------------------------------------------------------
@@ -2546,21 +2500,26 @@ namespace DomainLockoutHelper
         // -------------------------------------------------------------
         private void AccountSelectionChanged(object sender, EventArgs e)
         {
+            if (_suppressAccountSelection) return;
             ListBox lst = sender as ListBox;
             if (lst == null || lst.SelectedItem == null) return;
 
             // Deselect the other list box so only one account is highlighted at a time
-            if (lst == _lstCurrentAccounts && _lstHistoricalAccounts.SelectedItem != null)
+            _suppressAccountSelection = true;
+            try
             {
-                _lstHistoricalAccounts.SelectedIndexChanged -= AccountSelectionChanged;
-                _lstHistoricalAccounts.ClearSelected();
-                _lstHistoricalAccounts.SelectedIndexChanged += AccountSelectionChanged;
+                if (lst == _lstCurrentAccounts && _lstHistoricalAccounts.SelectedItem != null)
+                {
+                    _lstHistoricalAccounts.ClearSelected();
+                }
+                else if (lst == _lstHistoricalAccounts && _lstCurrentAccounts.SelectedItem != null)
+                {
+                    _lstCurrentAccounts.ClearSelected();
+                }
             }
-            else if (lst == _lstHistoricalAccounts && _lstCurrentAccounts.SelectedItem != null)
+            finally
             {
-                _lstCurrentAccounts.SelectedIndexChanged -= AccountSelectionChanged;
-                _lstCurrentAccounts.ClearSelected();
-                _lstCurrentAccounts.SelectedIndexChanged += AccountSelectionChanged;
+                _suppressAccountSelection = false;
             }
 
             _selectedUser = lst.SelectedItem as UserRecord;
@@ -2569,458 +2528,520 @@ namespace DomainLockoutHelper
             _btnUnlock.Enabled = _selectedUser.IsCurrentlyLocked;
             _btnResetPassword.Enabled = true;
 
-            // Clear previous computer & QUSER sessions so QUSER never runs before a caller computer/IP is clicked
+            // Clear old session & computer details
             _selectedComputer = null;
             _selectedSession = null;
-            _quserLoadSeq++;
-            _isQuserBusy = false;
-            _lstCallerComputers.SelectedIndexChanged -= CallerSelectionChanged;
-            _lstCallerComputers.BeginUpdate();
-            _lstCallerComputers.Items.Clear();
-            Dictionary<string, CallerComputerItem> initCallers = new Dictionary<string, CallerComputerItem>(StringComparer.OrdinalIgnoreCase);
-            Dictionary<string, CallerComputerItem> initIps = new Dictionary<string, CallerComputerItem>(StringComparer.OrdinalIgnoreCase);
-            if (!string.IsNullOrEmpty(_selectedUser.LatestCaller))
-            {
-                string lc = _selectedUser.LatestCaller;
-                if (Regex.IsMatch(lc, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
-                {
-                    initIps[lc] = new CallerComputerItem { ComputerName = lc, EventCount = 1, LatestEvent = _selectedUser.LatestEventTime };
-                }
-                else
-                {
-                    initCallers[lc] = new CallerComputerItem { ComputerName = lc, EventCount = 1, LatestEvent = _selectedUser.LatestEventTime };
-                }
-            }
-            foreach (var evt in _selectedUser.Events)
-            {
-                if (!string.IsNullOrEmpty(evt.CallerComputer))
-                {
-                    string c = evt.CallerComputer;
-                    bool isIp = Regex.IsMatch(c, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$");
-                    Dictionary<string, CallerComputerItem> dict = isIp ? initIps : initCallers;
-                    if (!dict.ContainsKey(c)) dict[c] = new CallerComputerItem { ComputerName = c, EventCount = 0, LatestEvent = evt.TimeCreated };
-                    dict[c].EventCount++;
-                    if (dict[c].LatestEvent == null || evt.TimeCreated > dict[c].LatestEvent) dict[c].LatestEvent = evt.TimeCreated;
-                }
-                if (!string.IsNullOrEmpty(evt.SourceIp))
-                {
-                    string sip = evt.SourceIp;
-                    if (!initIps.ContainsKey(sip)) initIps[sip] = new CallerComputerItem { ComputerName = sip, EventCount = 0, LatestEvent = evt.TimeCreated };
-                    initIps[sip].EventCount++;
-                    if (initIps[sip].LatestEvent == null || evt.TimeCreated > initIps[sip].LatestEvent) initIps[sip].LatestEvent = evt.TimeCreated;
-                }
-            }
-            foreach (var cItem in initCallers.Values) _lstCallerComputers.Items.Add(cItem);
-            _lstCallerComputers.ClearSelected();
-            _lstCallerComputers.EndUpdate();
-            _lstCallerComputers.SelectedIndexChanged += CallerSelectionChanged;
-
-            _lstNotableIPs.SelectedIndexChanged -= NotableIpSelectionChanged;
-            _lstNotableIPs.BeginUpdate();
-            _lstNotableIPs.Items.Clear();
-            foreach (var ipItem in initIps.Values)
-            {
-                lock (_ptrCacheLock)
-                {
-                    string cachedHost;
-                    if (_ptrCache.TryGetValue(ipItem.ComputerName, out cachedHost) && !string.IsNullOrEmpty(cachedHost))
-                    {
-                        ipItem.ResolvedHostname = cachedHost;
-                    }
-                }
-                _lstNotableIPs.Items.Add(ipItem);
-            }
-            _lstNotableIPs.ClearSelected();
-            _lstNotableIPs.EndUpdate();
-            _lstNotableIPs.SelectedIndexChanged += NotableIpSelectionChanged;
-
             _lvSessions.Items.Clear();
             _btnLogoffUser.Enabled = false;
+            _btnLogoffUser.Text = "LOG OFF USER SESSION";
             _btnRebootComputer.Enabled = false;
-            _rtbComputerDetails.Text = (_lstCallerComputers.Items.Count > 0 || _lstNotableIPs.Items.Count > 0)
-                ? "Showing cached caller computers and notable IPs while targeted forensics finish loading...\r\n\r\nYou may click any item above now to run QUSER."
-                : "Loading caller computers and notable IPs for selected account...";
 
-            // Render immediate summary from cached events while targeted forensics & caller computers load
-            RenderAccountDetails(_selectedUser, new HashSet<string>());
+            // 1. Initial render with existing/cached data
+            PopulateCallerComputersAndRender(_selectedUser, false);
 
+            // 2. Asynchronously fetch deep targeted forensics (4625, 4771, 4624, 4740, 4776, 4767, 4724) for this user
             UserRecord targetForForensics = _selectedUser;
-            int loadSeq = ++_accountLoadSeq;
-            List<LockoutEventItem> existingEventsSnapshot = new List<LockoutEventItem>(targetForForensics.Events);
-            string latestCallerSnapshot = targetForForensics.LatestCaller;
-            DateTime? latestTimeSnapshot = targetForForensics.LatestEventTime;
-
-            _isAccountBusy = true;
-            UpdateProgressBarVisibility();
-            _statusLabel.Text = string.Format("Loading targeted forensics (4625, 4771, 4624) and caller computers / notable IPs for {0}...", targetForForensics.SamAccountName);
-
+            string domSnapshot = _domainName;
+            List<string> dcsSnapshot = new List<string>(_discoveredDCs);
+            int windowDaysSnapshot = _scanWindowDays;
+            int querySeq = Interlocked.Increment(ref _forensicsQuerySeq);
             ThreadPool.QueueUserWorkItem(state =>
             {
-                List<LockoutEventItem> deepEvents = FetchTargetedForensicEventsList(targetForForensics);
-                if (this.IsDisposed || loadSeq != _accountLoadSeq) return;
-
-                List<LockoutEventItem> combinedEvents = new List<LockoutEventItem>(existingEventsSnapshot);
-                foreach (var de in deepEvents)
-                {
-                    if (!combinedEvents.Exists(ev => ev.EventId == de.EventId && ev.RecordId == de.RecordId && ev.DomainController == de.DomainController))
-                    {
-                        combinedEvents.Add(de);
-                    }
-                }
-                combinedEvents.Sort((a, b) => b.TimeCreated.CompareTo(a.TimeCreated));
-
-                // 1. Build Caller Computers (Workstations / Servers)
-                Dictionary<string, CallerComputerItem> callerMap = new Dictionary<string, CallerComputerItem>(StringComparer.OrdinalIgnoreCase);
-                if (!string.IsNullOrEmpty(latestCallerSnapshot) && !Regex.IsMatch(latestCallerSnapshot, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
-                {
-                    callerMap[latestCallerSnapshot] = new CallerComputerItem
-                    {
-                        ComputerName = latestCallerSnapshot,
-                        EventCount = 1,
-                        LatestEvent = latestTimeSnapshot
-                    };
-                }
-
-                foreach (var evt in combinedEvents)
-                {
-                    string target = !string.IsNullOrEmpty(evt.CallerComputer) ? evt.CallerComputer : null;
-                    if (!string.IsNullOrEmpty(target) && !Regex.IsMatch(target, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
-                    {
-                        if (!callerMap.ContainsKey(target))
-                        {
-                            callerMap[target] = new CallerComputerItem
-                            {
-                                ComputerName = target,
-                                EventCount = 0,
-                                LatestEvent = evt.TimeCreated
-                            };
-                        }
-                        callerMap[target].EventCount++;
-                        if (callerMap[target].LatestEvent == null || evt.TimeCreated > callerMap[target].LatestEvent)
-                        {
-                            callerMap[target].LatestEvent = evt.TimeCreated;
-                        }
-                    }
-                }
-
-                // 2. Build Notable Client IPs & run Reverse DNS PTR lookup with bounded parallelism & 1500ms timeout
-                Dictionary<string, CallerComputerItem> ipMap = new Dictionary<string, CallerComputerItem>(StringComparer.OrdinalIgnoreCase);
-                foreach (var evt in combinedEvents)
-                {
-                    string ipTarget = !string.IsNullOrEmpty(evt.SourceIp) ? evt.SourceIp : null;
-                    if (string.IsNullOrEmpty(ipTarget) && !string.IsNullOrEmpty(evt.CallerComputer) && Regex.IsMatch(evt.CallerComputer, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
-                    {
-                        ipTarget = evt.CallerComputer;
-                    }
-
-                    if (!string.IsNullOrEmpty(ipTarget))
-                    {
-                        if (!ipMap.ContainsKey(ipTarget))
-                        {
-                            ipMap[ipTarget] = new CallerComputerItem
-                            {
-                                ComputerName = ipTarget,
-                                EventCount = 0,
-                                LatestEvent = evt.TimeCreated
-                            };
-                        }
-                        ipMap[ipTarget].EventCount++;
-                        if (ipMap[ipTarget].LatestEvent == null || evt.TimeCreated > ipMap[ipTarget].LatestEvent)
-                        {
-                            ipMap[ipTarget].LatestEvent = evt.TimeCreated;
-                        }
-                    }
-                }
-
-                List<CallerComputerItem> ipList = new List<CallerComputerItem>(ipMap.Values);
-                AppDomainHelper.RunBoundedParallel(ipList, 4, delegate(CallerComputerItem item)
-                {
-                    if (this.IsDisposed || loadSeq != _accountLoadSeq) return;
-                    string resolved = ResolvePtrWithTimeout(item.ComputerName, 700);
-                    if (!string.IsNullOrEmpty(resolved))
-                    {
-                        item.ResolvedHostname = resolved;
-                    }
-                });
-
-                List<CallerComputerItem> filteredIpItems = new List<CallerComputerItem>();
-                HashSet<string> seenResolvedShortHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (var item in ipList)
-                {
-                    bool skip = false;
-                    if (!string.IsNullOrEmpty(item.ResolvedHostname))
-                    {
-                        string shortHost = item.ResolvedHostname.Contains(".") ? item.ResolvedHostname.Split('.')[0] : item.ResolvedHostname;
-
-                        CallerComputerItem matchingCaller = null;
-                        foreach (var kvp in callerMap)
-                        {
-                            string cShort = kvp.Key.Contains(".") ? kvp.Key.Split('.')[0] : kvp.Key;
-                            if (string.Equals(shortHost, cShort, StringComparison.OrdinalIgnoreCase))
-                            {
-                                matchingCaller = kvp.Value;
-                                break;
-                            }
-                        }
-
-                        if (matchingCaller != null)
-                        {
-                            skip = true;
-                            matchingCaller.EventCount += item.EventCount;
-                            if (item.LatestEvent.HasValue && (!matchingCaller.LatestEvent.HasValue || item.LatestEvent > matchingCaller.LatestEvent))
-                            {
-                                matchingCaller.LatestEvent = item.LatestEvent;
-                            }
-                            if (!matchingCaller.AssociatedIPs.Contains(item.ComputerName))
-                            {
-                                matchingCaller.AssociatedIPs.Add(item.ComputerName);
-                            }
-                        }
-
-                        if (!skip)
-                        {
-                            if (seenResolvedShortHosts.Contains(shortHost))
-                            {
-                                skip = true;
-                            }
-                            else
-                            {
-                                seenResolvedShortHosts.Add(shortHost);
-                            }
-                        }
-                    }
-
-                    if (!skip)
-                    {
-                        filteredIpItems.Add(item);
-                    }
-                }
-
-                HashSet<string> combinedKeys = new HashSet<string>(callerMap.Keys, StringComparer.OrdinalIgnoreCase);
-                foreach (var k in ipMap.Keys) combinedKeys.Add(k);
-
-                if (this.IsDisposed) return;
-                try
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (this.IsDisposed) return;
-                        if (loadSeq != _accountLoadSeq) return;
-
-                        _isAccountBusy = false;
-                        UpdateProgressBarVisibility();
-
-                        if (_selectedUser == null || !string.Equals(_selectedUser.SamAccountName, targetForForensics.SamAccountName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            return;
-                        }
-
-                        // Merge newly retrieved targeted events on UI thread
-                        foreach (var de in deepEvents)
-                        {
-                            if (!_selectedUser.Events.Exists(ev => ev.EventId == de.EventId && ev.RecordId == de.RecordId && ev.DomainController == de.DomainController))
-                            {
-                                _selectedUser.Events.Add(de);
-                            }
-                        }
-                        _selectedUser.Events.Sort((a, b) => b.TimeCreated.CompareTo(a.TimeCreated));
-
-                        CallerComputerItem prevComp = _lstCallerComputers.SelectedItem as CallerComputerItem;
-                        CallerComputerItem prevIp = _lstNotableIPs.SelectedItem as CallerComputerItem;
-                        string prevCompName = prevComp != null ? prevComp.ComputerName : null;
-                        string prevIpName = prevIp != null ? prevIp.ComputerName : null;
-
-                        // Populate Caller Computers & Notable IPs WITHOUT auto-selecting index 0 or running QUSER
-                        _lstCallerComputers.SelectedIndexChanged -= CallerSelectionChanged;
-                        _lstCallerComputers.BeginUpdate();
-                        _lstCallerComputers.Items.Clear();
-                        int restoreCompIdx = -1;
-                        foreach (var cItem in callerMap.Values)
-                        {
-                            int idx = _lstCallerComputers.Items.Add(cItem);
-                            if (prevCompName != null && string.Equals(cItem.ComputerName, prevCompName, StringComparison.OrdinalIgnoreCase))
-                            {
-                                restoreCompIdx = idx;
-                            }
-                        }
-                        if (restoreCompIdx >= 0) _lstCallerComputers.SelectedIndex = restoreCompIdx;
-                        else _lstCallerComputers.ClearSelected();
-                        _lstCallerComputers.EndUpdate();
-                        _lstCallerComputers.SelectedIndexChanged += CallerSelectionChanged;
-
-                        _lstNotableIPs.SelectedIndexChanged -= NotableIpSelectionChanged;
-                        _lstNotableIPs.BeginUpdate();
-                        _lstNotableIPs.Items.Clear();
-                        int restoreIpIdx = -1;
-                        foreach (var ipItem in filteredIpItems)
-                        {
-                            int idx = _lstNotableIPs.Items.Add(ipItem);
-                            if (prevIpName != null && string.Equals(ipItem.ComputerName, prevIpName, StringComparison.OrdinalIgnoreCase))
-                            {
-                                restoreIpIdx = idx;
-                            }
-                        }
-                        if (restoreIpIdx >= 0) _lstNotableIPs.SelectedIndex = restoreIpIdx;
-                        else _lstNotableIPs.ClearSelected();
-                        _lstNotableIPs.EndUpdate();
-                        _lstNotableIPs.SelectedIndexChanged += NotableIpSelectionChanged;
-
-                        if (string.IsNullOrEmpty(_selectedComputer))
-                        {
-                            if (_lstCallerComputers.Items.Count > 0 || _lstNotableIPs.Items.Count > 0)
-                            {
-                                _rtbComputerDetails.Text = "Caller computers and notable client IPs loaded.\r\n\r\nClick any caller computer or notable IP above to inspect its Active Directory record and run QUSER for current sessions.";
-                            }
-                            else
-                            {
-                                _rtbComputerDetails.Text = "No caller computers or client IP addresses recorded for this account.\r\n(Some authentications like NTLM or direct LDAP queries may omit workstation names).";
-                            }
-                        }
-
-                        RenderAccountDetails(_selectedUser, combinedKeys);
-
-                        _statusLabel.Text = string.Format(
-                            "Loaded {0} caller computer(s) and {1} notable IP(s) for {2}. Click a caller computer/IP to run QUSER.",
-                            _lstCallerComputers.Items.Count,
-                            _lstNotableIPs.Items.Count,
-                            _selectedUser.SamAccountName);
-                    }));
-                }
-                catch { }
+                FetchTargetedForensicEvents(targetForForensics, domSnapshot, dcsSnapshot, windowDaysSnapshot, querySeq);
             });
         }
 
-        private List<LockoutEventItem> FetchTargetedForensicEventsList(UserRecord user)
+        private void RefreshAccountListItemText(UserRecord user)
         {
-            List<LockoutEventItem> deepEvents = new List<LockoutEventItem>();
-            if (user == null) return deepEvents;
-            string safeSam = AppDomainHelper.SanitizeXPathValue(user.SamAccountName);
-            if (string.IsNullOrEmpty(safeSam)) return deepEvents;
+            if (user == null) return;
+            _suppressAccountSelection = true;
+            try
+            {
+                int curIdx = _lstCurrentAccounts.Items.IndexOf(user);
+                if (curIdx >= 0)
+                {
+                    bool wasSel = (_lstCurrentAccounts.SelectedIndex == curIdx);
+                    _lstCurrentAccounts.Items[curIdx] = user;
+                    if (wasSel) _lstCurrentAccounts.SelectedIndex = curIdx;
+                    return;
+                }
+                int histIdx = _lstHistoricalAccounts.Items.IndexOf(user);
+                if (histIdx >= 0)
+                {
+                    bool wasSel = (_lstHistoricalAccounts.SelectedIndex == histIdx);
+                    _lstHistoricalAccounts.Items[histIdx] = user;
+                    if (wasSel) _lstHistoricalAccounts.SelectedIndex = histIdx;
+                }
+            }
+            finally
+            {
+                _suppressAccountSelection = false;
+            }
+        }
 
-            List<string> dcs = _discoveredDCs;
-            if (dcs == null || dcs.Count == 0) return deepEvents;
+        private void PopulateCallerComputersAndRender(UserRecord user, bool preserveComputerSelection)
+        {
+            if (user == null) return;
 
-            string rawDom = !string.IsNullOrEmpty(_domainName) ? _domainName : Environment.GetEnvironmentVariable("USERDNSDOMAIN");
-            string safeDom = AppDomainHelper.SanitizeXPathValue(rawDom);
+            string prevComputer = null;
+            bool prevWasNotableIp = false;
+            if (preserveComputerSelection)
+            {
+                CallerComputerItem prevCompItem = _lstCallerComputers.SelectedItem as CallerComputerItem;
+                CallerComputerItem prevIpItem = _lstNotableIPs.SelectedItem as CallerComputerItem;
+                if (prevCompItem != null) { prevComputer = prevCompItem.ComputerName; prevWasNotableIp = false; }
+                else if (prevIpItem != null) { prevComputer = prevIpItem.ComputerName; prevWasNotableIp = true; }
+            }
+
+            // 1. Populate Caller Computers (Strictly Workstations / Servers) - built strictly from Events to avoid double counting
+            Dictionary<string, CallerComputerItem> callerMap = new Dictionary<string, CallerComputerItem>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var evt in user.Events)
+            {
+                string target = !string.IsNullOrEmpty(evt.CallerComputer) ? evt.CallerComputer : null;
+                if (!string.IsNullOrEmpty(target) && !IsIpAddress(target))
+                {
+                    if (!callerMap.ContainsKey(target))
+                    {
+                        callerMap[target] = new CallerComputerItem
+                        {
+                            ComputerName = target,
+                            EventCount = 0,
+                            LatestEvent = evt.TimeCreated
+                        };
+                    }
+                    callerMap[target].EventCount++;
+                    if (callerMap[target].LatestEvent == null || evt.TimeCreated > callerMap[target].LatestEvent)
+                    {
+                        callerMap[target].LatestEvent = evt.TimeCreated;
+                    }
+                }
+            }
+
+            if (callerMap.Count == 0 && !string.IsNullOrEmpty(user.LatestCaller) && !IsIpAddress(user.LatestCaller))
+            {
+                callerMap[user.LatestCaller] = new CallerComputerItem
+                {
+                    ComputerName = user.LatestCaller,
+                    EventCount = 1,
+                    LatestEvent = user.LatestEventTime
+                };
+            }
+
+            _suppressComputerSelection = true;
+            try
+            {
+                _lstCallerComputers.BeginUpdate();
+                _lstCallerComputers.Items.Clear();
+                foreach (var item in callerMap.Values)
+                {
+                    _lstCallerComputers.Items.Add(item);
+                }
+                _lstCallerComputers.EndUpdate();
+            }
+            finally
+            {
+                _suppressComputerSelection = false;
+            }
+
+            // 2. Populate Notable Client IPs (Strictly Event Log Source IPs)
+            Dictionary<string, CallerComputerItem> ipMap = new Dictionary<string, CallerComputerItem>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var evt in user.Events)
+            {
+                string ipTarget = !string.IsNullOrEmpty(evt.SourceIp) ? evt.SourceIp : null;
+                if (string.IsNullOrEmpty(ipTarget) && !string.IsNullOrEmpty(evt.CallerComputer) && IsIpAddress(evt.CallerComputer))
+                {
+                    ipTarget = evt.CallerComputer;
+                }
+
+                if (!string.IsNullOrEmpty(ipTarget))
+                {
+                    if (!ipMap.ContainsKey(ipTarget))
+                    {
+                        ipMap[ipTarget] = new CallerComputerItem
+                        {
+                            ComputerName = ipTarget,
+                            EventCount = 0,
+                            LatestEvent = evt.TimeCreated
+                        };
+                    }
+                    ipMap[ipTarget].EventCount++;
+                    if (ipMap[ipTarget].LatestEvent == null || evt.TimeCreated > ipMap[ipTarget].LatestEvent)
+                    {
+                        ipMap[ipTarget].LatestEvent = evt.TimeCreated;
+                    }
+                }
+            }
+
+            List<CallerComputerItem> ipItems = new List<CallerComputerItem>(ipMap.Values);
+            _suppressComputerSelection = true;
+            try
+            {
+                _lstNotableIPs.BeginUpdate();
+                _lstNotableIPs.Items.Clear();
+                foreach (var item in ipItems)
+                {
+                    _lstNotableIPs.Items.Add(item);
+                }
+                _lstNotableIPs.EndUpdate();
+            }
+            finally
+            {
+                _suppressComputerSelection = false;
+            }
+
+            // Snapshot data for background Reverse DNS resolution (no cross-thread mutation of UI collections/maps)
+            string currentSam = user.SamAccountName;
+            List<string> callerKeysSnapshot = new List<string>(callerMap.Keys);
+            List<string> ipAddressesSnapshot = new List<string>();
+            foreach (var ipItem in ipItems) ipAddressesSnapshot.Add(ipItem.ComputerName);
+            int renderSeq = Interlocked.Increment(ref _callerRenderSeq);
+
+            if (ipAddressesSnapshot.Count > 0)
+            {
+                ThreadPool.QueueUserWorkItem(state =>
+                {
+                    Dictionary<string, string> resolvedByIp = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (string ipStr in ipAddressesSnapshot)
+                    {
+                        try
+                        {
+                            IPAddress addr;
+                            if (IPAddress.TryParse(ipStr, out addr))
+                            {
+                                IPHostEntry entry = Dns.GetHostEntry(addr);
+                                if (entry != null && !string.IsNullOrEmpty(entry.HostName))
+                                {
+                                    resolvedByIp[ipStr] = entry.HostName;
+                                }
+                                else
+                                {
+                                    resolvedByIp[ipStr] = "(cannot resolve)";
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            resolvedByIp[ipStr] = "(cannot resolve)";
+                        }
+                    }
+
+                    SafeBeginInvoke((Action)(() =>
+                    {
+                        // Verify the same user and render pass are still active
+                        if (_selectedUser == null || !string.Equals(_selectedUser.SamAccountName, currentSam, StringComparison.OrdinalIgnoreCase))
+                            return;
+                        if (renderSeq != _callerRenderSeq)
+                            return;
+
+                        List<CallerComputerItem> filteredIpItems = new List<CallerComputerItem>();
+                        HashSet<string> seenResolvedShortHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        bool callerMapUpdated = false;
+
+                        foreach (var item in ipItems)
+                        {
+                            string resolvedHost = null;
+                            resolvedByIp.TryGetValue(item.ComputerName, out resolvedHost);
+                            if (!string.IsNullOrEmpty(resolvedHost))
+                            {
+                                item.ResolvedHostname = resolvedHost;
+                            }
+
+                            bool skip = false;
+                            if (!string.IsNullOrEmpty(resolvedHost) && !resolvedHost.StartsWith("("))
+                            {
+                                string shortHost = resolvedHost.Contains(".") ? resolvedHost.Split('.')[0] : resolvedHost;
+
+                                CallerComputerItem matchingCaller = null;
+                                foreach (string cKey in callerKeysSnapshot)
+                                {
+                                    string cShort = cKey.Contains(".") ? cKey.Split('.')[0] : cKey;
+                                    if (string.Equals(shortHost, cShort, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        callerMap.TryGetValue(cKey, out matchingCaller);
+                                        break;
+                                    }
+                                }
+
+                                if (matchingCaller != null)
+                                {
+                                    skip = true;
+                                    if (!matchingCaller.AssociatedIPs.Contains(item.ComputerName))
+                                    {
+                                        matchingCaller.AssociatedIPs.Add(item.ComputerName);
+                                        matchingCaller.EventCount += item.EventCount;
+                                        if (item.LatestEvent.HasValue && (!matchingCaller.LatestEvent.HasValue || item.LatestEvent > matchingCaller.LatestEvent))
+                                        {
+                                            matchingCaller.LatestEvent = item.LatestEvent;
+                                        }
+                                        callerMapUpdated = true;
+                                    }
+                                }
+                                else if (seenResolvedShortHosts.Contains(shortHost))
+                                {
+                                    skip = true;
+                                }
+                                else
+                                {
+                                    seenResolvedShortHosts.Add(shortHost);
+                                }
+                            }
+
+                            if (!skip)
+                            {
+                                filteredIpItems.Add(item);
+                            }
+                        }
+
+                        _suppressComputerSelection = true;
+                        try
+                        {
+                            if (callerMapUpdated)
+                            {
+                                CallerComputerItem selComp = _lstCallerComputers.SelectedItem as CallerComputerItem;
+                                string selCompName = selComp != null ? selComp.ComputerName : null;
+                                _lstCallerComputers.BeginUpdate();
+                                _lstCallerComputers.Items.Clear();
+                                int restoreIdx = -1;
+                                int idx = 0;
+                                foreach (var cItem in callerMap.Values)
+                                {
+                                    _lstCallerComputers.Items.Add(cItem);
+                                    if (selCompName != null && string.Equals(cItem.ComputerName, selCompName, StringComparison.OrdinalIgnoreCase))
+                                        restoreIdx = idx;
+                                    idx++;
+                                }
+                                _lstCallerComputers.EndUpdate();
+                                if (restoreIdx >= 0) _lstCallerComputers.SelectedIndex = restoreIdx;
+                            }
+
+                            CallerComputerItem selIp = _lstNotableIPs.SelectedItem as CallerComputerItem;
+                            string selIpName = selIp != null ? selIp.ComputerName : null;
+                            _lstNotableIPs.BeginUpdate();
+                            _lstNotableIPs.Items.Clear();
+                            int restoreIpIdx = -1;
+                            int ipIdx = 0;
+                            foreach (var item in filteredIpItems)
+                            {
+                                _lstNotableIPs.Items.Add(item);
+                                if (selIpName != null && string.Equals(item.ComputerName, selIpName, StringComparison.OrdinalIgnoreCase))
+                                    restoreIpIdx = ipIdx;
+                                ipIdx++;
+                            }
+                            _lstNotableIPs.EndUpdate();
+                            if (restoreIpIdx >= 0) _lstNotableIPs.SelectedIndex = restoreIpIdx;
+                        }
+                        finally
+                        {
+                            _suppressComputerSelection = false;
+                        }
+
+                        if (_lstNotableIPs.Items.Count > 0 && _lstCallerComputers.Items.Count == 0 && _lstNotableIPs.SelectedIndex == -1)
+                        {
+                            _lstNotableIPs.SelectedIndex = 0;
+                        }
+                    }));
+                });
+            }
+
+            // Restore or auto-select computer / IP
+            bool restored = false;
+            if (preserveComputerSelection && !string.IsNullOrEmpty(prevComputer))
+            {
+                _suppressComputerSelection = true;
+                try
+                {
+                    ListBox targetList = prevWasNotableIp ? _lstNotableIPs : _lstCallerComputers;
+                    for (int i = 0; i < targetList.Items.Count; i++)
+                    {
+                        CallerComputerItem ci = targetList.Items[i] as CallerComputerItem;
+                        if (ci != null && string.Equals(ci.ComputerName, prevComputer, StringComparison.OrdinalIgnoreCase))
+                        {
+                            targetList.SelectedIndex = i;
+                            restored = true;
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    _suppressComputerSelection = false;
+                }
+            }
+
+            if (!restored)
+            {
+                if (_lstCallerComputers.Items.Count > 0)
+                {
+                    _lstCallerComputers.SelectedIndex = 0;
+                }
+                else if (_lstNotableIPs.Items.Count > 0)
+                {
+                    _lstNotableIPs.SelectedIndex = 0;
+                }
+                else
+                {
+                    _rtbComputerDetails.Text = "No caller computers or client IP addresses recorded for this account.\r\n(Some authentications like NTLM or direct LDAP queries may omit workstation names).";
+                }
+            }
+
+            HashSet<string> combinedKeys = new HashSet<string>(callerMap.Keys, StringComparer.OrdinalIgnoreCase);
+            foreach (var k in ipMap.Keys) combinedKeys.Add(k);
+
+            RenderAccountDetails(user, combinedKeys);
+        }
+
+        private void FetchTargetedForensicEvents(UserRecord user, string domSnapshot, List<string> dcs, int windowDays, int querySeq)
+        {
+            if (user == null || dcs == null || dcs.Count == 0) return;
+            string sam = user.SamAccountName;
+            string dom = !string.IsNullOrEmpty(domSnapshot) ? domSnapshot : Environment.GetEnvironmentVariable("USERDNSDOMAIN");
+
+            string samLit = FormatXPathLiteral(sam);
+            if (samLit == null) return; // Reject characters unsafe for Windows Event Log XPath 1.0 literal
 
             string userTargetFilter;
-            if (!string.IsNullOrEmpty(safeDom) && !safeDom.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(dom) && !dom.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
             {
-                userTargetFilter = string.Format("(*[EventData[Data[@Name='TargetUserName']='{0}']] or *[EventData[Data[@Name='TargetUserName']='{0}@{1}']] or *[EventData[Data[@Name='SamAccountName']='{0}']])", safeSam, safeDom);
+                string upnLit = FormatXPathLiteral(sam + "@" + dom);
+                if (upnLit != null)
+                {
+                    userTargetFilter = string.Format("(*[EventData[Data[@Name='TargetUserName']={0}]] or *[EventData[Data[@Name='TargetUserName']={1}]] or *[EventData[Data[@Name='SamAccountName']={0}]])", samLit, upnLit);
+                }
+                else
+                {
+                    userTargetFilter = string.Format("(*[EventData[Data[@Name='TargetUserName']={0}]] or *[EventData[Data[@Name='SamAccountName']={0}]])", samLit);
+                }
             }
             else
             {
-                userTargetFilter = string.Format("(*[EventData[Data[@Name='TargetUserName']='{0}']] or *[EventData[Data[@Name='SamAccountName']='{0}']])", safeSam);
+                userTargetFilter = string.Format("(*[EventData[Data[@Name='TargetUserName']={0}]] or *[EventData[Data[@Name='SamAccountName']={0}]])", samLit);
             }
 
+            long lockoutWindowMs = (long)Math.Max(1, windowDays) * 86400000L;
             string xpath = string.Format(
-                "*[System[(((EventID=4625 or EventID=4771 or EventID=4740 or EventID=4776 or EventID=4767 or EventID=4724) and TimeCreated[timediff(@SystemTime) <= 604800000]) or (EventID=4624 and TimeCreated[timediff(@SystemTime) <= 86400000]))]] and {0}",
+                "*[System[(((EventID=4625 or EventID=4771 or EventID=4740 or EventID=4776 or EventID=4767 or EventID=4724) and TimeCreated[timediff(@SystemTime) <= {0}]) or (EventID=4624 and TimeCreated[timediff(@SystemTime) <= 86400000]))]] and {1}",
+                lockoutWindowMs,
                 userTargetFilter);
 
+            List<LockoutEventItem> deepEvents = new List<LockoutEventItem>();
             object deepLock = new object();
 
-            AppDomainHelper.RunBoundedParallel(dcs, 4, delegate(string dc)
+            RunBoundedParallel(dcs, 4, delegate(string dc)
             {
+                if (this.IsDisposed || querySeq != _forensicsQuerySeq) return;
                 List<LockoutEventItem> dcEvents = new List<LockoutEventItem>();
                 try
                 {
+                    // Targeted query strictly for this single user, bounded to selected window (4624 capped at 24h), NEWEST FIRST (max 50 per DC)
                     EventLogQuery query = new EventLogQuery("Security", PathType.LogName, xpath);
                     query.ReverseDirection = true;
-                    query.Session = CreateEventLogSession(dc);
-
-                    Stopwatch dcSw = Stopwatch.StartNew();
-                    using (EventLogReader reader = new EventLogReader(query))
+                    using (EventLogSession elSession = CreateEventLogSession(dc, dom))
                     {
-                        EventRecord record;
-                        int count = 0;
-                        while ((record = reader.ReadEvent()) != null && count < 35)
+                        query.Session = elSession;
+                        Stopwatch dcSw = Stopwatch.StartNew();
+
+                        using (EventLogReader reader = new EventLogReader(query))
                         {
-                            using (record)
+                            EventRecord record;
+                            int count = 0;
+                            while (count < 50 && (record = reader.ReadEvent(TimeSpan.FromSeconds(3))) != null)
                             {
-                                if (dcSw.ElapsedMilliseconds > 3000) break;
-                                count++;
-                                int id = record.Id;
-                                string caller = null;
-                                string sourceIp = null;
-                                string logonType = null;
-                                string subStatus = null;
-                                string unlockedByVal = null;
-
-                                string xml = "";
-                                try { xml = record.ToXml() ?? ""; } catch { }
-
-                            if (id == 4625)
-                            {
-                                sourceIp = GetNamedEventDataFromXml(xml, "IpAddress");
-                                caller = GetNamedEventDataFromXml(xml, "WorkstationName");
-                                logonType = GetNamedEventDataFromXml(xml, "LogonType");
-                                subStatus = GetNamedEventDataFromXml(xml, "SubStatus");
-                                if (string.IsNullOrEmpty(subStatus)) subStatus = GetNamedEventDataFromXml(xml, "Status");
-                            }
-                            else if (id == 4771)
-                            {
-                                sourceIp = GetNamedEventDataFromXml(xml, "ClientAddress");
-                                if (string.IsNullOrEmpty(sourceIp)) sourceIp = GetNamedEventDataFromXml(xml, "IpAddress");
-                                subStatus = GetNamedEventDataFromXml(xml, "FailureCode");
-                                if (string.IsNullOrEmpty(subStatus)) subStatus = GetNamedEventDataFromXml(xml, "Status");
-                            }
-                            else if (id == 4624)
-                            {
-                                caller = GetNamedEventDataFromXml(xml, "WorkstationName");
-                                sourceIp = GetNamedEventDataFromXml(xml, "IpAddress");
-                                logonType = GetNamedEventDataFromXml(xml, "LogonType");
-                            }
-                            else if (id == 4740)
-                            {
-                                caller = GetNamedEventDataFromXml(xml, "Workstation");
-                                subStatus = "Account Locked Out";
-                            }
-                            else if (id == 4776)
-                            {
-                                caller = GetNamedEventDataFromXml(xml, "Workstation");
-                                subStatus = GetNamedEventDataFromXml(xml, "Status");
-                                if (string.IsNullOrEmpty(subStatus)) subStatus = "0xC000006A (Bad Password)";
-                            }
-                            else if (id == 4767)
-                            {
-                                unlockedByVal = GetNamedEventDataFromXml(xml, "SubjectUserName");
-                                subStatus = "Account Unlocked";
-                            }
-                            else if (id == 4724)
-                            {
-                                unlockedByVal = GetNamedEventDataFromXml(xml, "SubjectUserName");
-                                subStatus = "Administrator Password Reset";
-                            }
-
-                            if (!string.IsNullOrEmpty(sourceIp))
-                            {
-                                sourceIp = sourceIp.Replace("::ffff:", "").Trim();
-                                if (sourceIp == "-" || sourceIp == "127.0.0.1" || sourceIp == "::1") sourceIp = null;
-                            }
-                            if (!string.IsNullOrEmpty(caller))
-                            {
-                                caller = caller.Trim();
-                                if (caller == "-" || caller == "?") caller = null;
-                            }
-
-                                dcEvents.Add(new LockoutEventItem
+                                using (record)
                                 {
-                                    TimeCreated = record.TimeCreated ?? DateTime.Now,
-                                    EventId = id,
-                                    CallerComputer = !string.IsNullOrEmpty(caller) ? NormalizeComputer(caller) : null,
-                                    SourceIp = sourceIp,
-                                    LogonType = DecodeLogonType(logonType),
-                                    StatusOrCode = DecodeSubStatus(subStatus),
-                                    UnlockedBy = unlockedByVal,
-                                    DomainController = dc,
-                                    RecordId = record.RecordId ?? 0
-                                });
+                                    if (dcSw.ElapsedMilliseconds > 3000) break;
+                                    count++;
+                                    int id = record.Id;
+                                    string caller = null;
+                                    string sourceIp = null;
+                                    string logonType = null;
+                                    string subStatus = null;
+                                    string unlockedByVal = null;
+
+                                    if (id == 4625)
+                                    {
+                                        sourceIp = GetNamedEventData(record, "IpAddress");
+                                        caller = GetNamedEventData(record, "WorkstationName");
+                                        logonType = GetNamedEventData(record, "LogonType");
+                                        subStatus = GetNamedEventData(record, "SubStatus");
+                                        if (string.IsNullOrEmpty(subStatus) || subStatus == "0x0") subStatus = GetNamedEventData(record, "Status");
+                                    }
+                                    else if (id == 4771)
+                                    {
+                                        sourceIp = GetNamedEventData(record, "ClientAddress");
+                                        if (string.IsNullOrEmpty(sourceIp)) sourceIp = GetNamedEventData(record, "IpAddress");
+                                        subStatus = GetNamedEventData(record, "Status");
+                                        if (string.IsNullOrEmpty(subStatus)) subStatus = GetNamedEventData(record, "FailureCode");
+                                    }
+                                    else if (id == 4624)
+                                    {
+                                        caller = GetNamedEventData(record, "WorkstationName");
+                                        sourceIp = GetNamedEventData(record, "IpAddress");
+                                        logonType = GetNamedEventData(record, "LogonType");
+                                    }
+                                    else if (id == 4740)
+                                    {
+                                        // Event 4740 stores caller computer in TargetDomainName
+                                        caller = GetNamedEventData(record, "TargetDomainName");
+                                        subStatus = "Account Locked Out";
+                                    }
+                                    else if (id == 4776)
+                                    {
+                                        caller = GetNamedEventData(record, "Workstation");
+                                        subStatus = GetNamedEventData(record, "Status");
+                                        if (string.IsNullOrEmpty(subStatus)) subStatus = "Validated";
+                                    }
+                                    else if (id == 4767)
+                                    {
+                                        string sUser = GetNamedEventData(record, "SubjectUserName");
+                                        string sDom = GetNamedEventData(record, "SubjectDomainName");
+                                        if (!string.IsNullOrEmpty(sUser))
+                                            unlockedByVal = !string.IsNullOrEmpty(sDom) ? sDom + "\\" + sUser : sUser;
+                                        subStatus = "Account Unlocked";
+                                    }
+                                    else if (id == 4724)
+                                    {
+                                        string sUser = GetNamedEventData(record, "SubjectUserName");
+                                        string sDom = GetNamedEventData(record, "SubjectDomainName");
+                                        if (!string.IsNullOrEmpty(sUser))
+                                            unlockedByVal = !string.IsNullOrEmpty(sDom) ? sDom + "\\" + sUser : sUser;
+                                        subStatus = "Administrator Password Reset";
+                                    }
+
+                                    if (!string.IsNullOrEmpty(sourceIp))
+                                    {
+                                        sourceIp = sourceIp.Replace("::ffff:", "").Trim();
+                                        if (sourceIp == "-" || sourceIp == "127.0.0.1" || sourceIp == "::1") sourceIp = null;
+                                    }
+                                    if (!string.IsNullOrEmpty(caller))
+                                    {
+                                        caller = caller.Trim();
+                                        if (caller == "-" || caller == "?") caller = null;
+                                    }
+
+                                    dcEvents.Add(new LockoutEventItem
+                                    {
+                                        TimeCreated = record.TimeCreated ?? DateTime.Now,
+                                        EventId = id,
+                                        CallerComputer = !string.IsNullOrEmpty(caller) ? NormalizeComputer(caller) : null,
+                                        SourceIp = sourceIp,
+                                        LogonType = DecodeLogonType(logonType),
+                                        StatusOrCode = DecodeSubStatus(subStatus),
+                                        UnlockedBy = unlockedByVal,
+                                        DomainController = dc,
+                                        RecordId = record.RecordId ?? 0
+                                    });
+                                }
                             }
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("Targeted event query error on " + dc + ": " + ex.Message);
+                }
 
                 if (dcEvents.Count > 0)
                 {
@@ -3031,19 +3052,50 @@ namespace DomainLockoutHelper
                 }
             });
 
-            return deepEvents;
-        }
-
-        private static string GetNamedEventDataFromXml(string xml, string dataName)
-        {
-            if (string.IsNullOrEmpty(xml) || string.IsNullOrEmpty(dataName)) return null;
-            try
+            if (deepEvents.Count > 0)
             {
-                Match m = Regex.Match(xml, string.Format(@"<Data\s+Name=['""]{0}['""]>([^<]*)</Data>", Regex.Escape(dataName)), RegexOptions.IgnoreCase);
-                if (m.Success) return m.Groups[1].Value.Trim();
+                SafeBeginInvoke((Action)(() =>
+                {
+                    if (querySeq != _forensicsQuerySeq) return;
+                    if (_selectedUser != null && string.Equals(_selectedUser.SamAccountName, sam, StringComparison.OrdinalIgnoreCase))
+                    {
+                        HashSet<string> seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var existing in _selectedUser.Events)
+                        {
+                            seenKeys.Add(string.Format("{0}|{1}|{2}", existing.EventId, existing.RecordId, existing.DomainController ?? ""));
+                        }
+
+                        bool added = false;
+                        foreach (var de in deepEvents)
+                        {
+                            string key = string.Format("{0}|{1}|{2}", de.EventId, de.RecordId, de.DomainController ?? "");
+                            if (seenKeys.Add(key))
+                            {
+                                _selectedUser.Events.Add(de);
+                                added = true;
+                            }
+                        }
+
+                        if (added)
+                        {
+                            _selectedUser.Events.Sort((a, b) => b.TimeCreated.CompareTo(a.TimeCreated));
+                            _selectedUser.EventCount = _selectedUser.Events.Count;
+                            if (_selectedUser.Events.Count > 0)
+                            {
+                                _selectedUser.LatestEventTime = _selectedUser.Events[0].TimeCreated;
+                                LockoutEventItem latestLock = _selectedUser.Events.Find(ev => !string.IsNullOrEmpty(ev.CallerComputer));
+                                if (latestLock != null)
+                                {
+                                    _selectedUser.LatestCaller = latestLock.CallerComputer;
+                                    _selectedUser.LatestDC = latestLock.DomainController;
+                                }
+                            }
+                            RefreshAccountListItemText(_selectedUser);
+                            PopulateCallerComputersAndRender(_selectedUser, true);
+                        }
+                    }
+                }));
             }
-            catch { }
-            return null;
         }
 
         private static Font GetMonospaceFont(float size)
@@ -3092,60 +3144,57 @@ namespace DomainLockoutHelper
             Color colWarning = isDark ? Color.FromArgb(251, 191, 36) : Color.FromArgb(194, 65, 12); // amber-400 / amber-700
             Color colMuted = isDark ? Color.FromArgb(148, 163, 184) : Color.FromArgb(100, 116, 139);
 
-            rtb.SuspendLayout();
-            try
+            string[] sectionKeywords = new string[] {
+                "[1] ACCOUNT SECURITY PROFILE",
+                "[2] ROOT CAUSE DIAGNOSIS",
+                "[3] CALLER COMPUTERS",
+                "[4] EVENT AUDIT LOG TIMELINE",
+                "CALLER COMPUTER NETWORK & DNS STATUS",
+                "ACTIVE DIRECTORY COMPUTER RECORD"
+            };
+            foreach (string kw in sectionKeywords)
             {
-                string[] sectionKeywords = new string[] {
-                    "[1] ACCOUNT SECURITY PROFILE",
-                    "[2] ROOT CAUSE DIAGNOSIS",
-                    "[3] CALLER COMPUTERS",
-                    "[4] EVENT AUDIT LOG TIMELINE",
-                    "CALLER COMPUTER NETWORK & DNS STATUS",
-                    "ACTIVE DIRECTORY COMPUTER RECORD"
-                };
-                foreach (string kw in sectionKeywords)
-                {
-                    HighlightAllMatches(rtb, kw, colHeader, FontStyle.Bold);
-                }
-
-                HighlightAllMatches(rtb, "YES (CURRENTLY LOCKED)", colLocked, FontStyle.Bold);
-                HighlightAllMatches(rtb, "NO (HISTORICAL RECORD)", colUnlocked, FontStyle.Bold);
-                HighlightAllMatches(rtb, "4740 (ACCOUNT LOCKED)", colLocked, FontStyle.Bold);
-                HighlightAllMatches(rtb, "4767 (ACCOUNT UNLOCKED)", colUnlocked, FontStyle.Bold);
-                HighlightAllMatches(rtb, "4624 (SUCCESSFUL LOGON)", colUnlocked, FontStyle.Regular);
-                HighlightAllMatches(rtb, "4625 (LOGON FAILURE)", colWarning, FontStyle.Regular);
-                HighlightAllMatches(rtb, "4771 (KERBEROS PREAUTH)", colWarning, FontStyle.Regular);
-                HighlightAllMatches(rtb, "4776 (NTLM VALIDATION)", colMuted, FontStyle.Regular);
-                HighlightAllMatches(rtb, "4724 (ADMIN RESET)", colHeader, FontStyle.Regular);
-
-                HighlightAllMatches(rtb, "0xC000006A (Bad Password)", colWarning, FontStyle.Bold);
-                HighlightAllMatches(rtb, "0xC0000234 (Account Locked Out)", colLocked, FontStyle.Bold);
-
-                rtb.Select(Math.Min(originalSelectionStart, rtb.TextLength), Math.Min(originalSelectionLength, Math.Max(0, rtb.TextLength - originalSelectionStart)));
-                rtb.Select(0, 0);
+                HighlightAllMatches(rtb, kw, colHeader, FontStyle.Bold);
             }
-            finally
+
+            HighlightAllMatches(rtb, "YES (CURRENTLY LOCKED)", colLocked, FontStyle.Bold);
+            HighlightAllMatches(rtb, "NO (HISTORICAL RECORD)", colUnlocked, FontStyle.Bold);
+            HighlightAllMatches(rtb, "4740 (ACCOUNT LOCKED)", colLocked, FontStyle.Bold);
+            HighlightAllMatches(rtb, "4767 (ACCOUNT UNLOCKED)", colUnlocked, FontStyle.Bold);
+            HighlightAllMatches(rtb, "4624 (SUCCESSFUL LOGON)", colUnlocked, FontStyle.Regular);
+            HighlightAllMatches(rtb, "4625 (LOGON FAILURE)", colWarning, FontStyle.Regular);
+            HighlightAllMatches(rtb, "4771 (KERBEROS PREAUTH)", colWarning, FontStyle.Regular);
+            HighlightAllMatches(rtb, "4776 (NTLM VALIDATION)", colMuted, FontStyle.Regular);
+            HighlightAllMatches(rtb, "4724 (ADMIN RESET)", colHeader, FontStyle.Regular);
+
+            HighlightAllMatches(rtb, "0xC000006A (Bad Password)", colWarning, FontStyle.Bold);
+            HighlightAllMatches(rtb, "0xC0000234 (Account Locked Out)", colLocked, FontStyle.Bold);
+            HighlightAllMatches(rtb, "[CONFIRMED STALE CREDENTIALS]", colLocked, FontStyle.Bold);
+            HighlightAllMatches(rtb, "[MUST CHANGE PASSWORD]", colWarning, FontStyle.Bold);
+
+            rtb.Select(0, 0);
+            if (originalSelectionStart >= 0 && originalSelectionStart <= rtb.TextLength)
             {
-                rtb.ResumeLayout();
+                int safeLen = (originalSelectionLength >= 0 && originalSelectionStart + originalSelectionLength <= rtb.TextLength)
+                    ? originalSelectionLength
+                    : 0;
+                rtb.Select(originalSelectionStart, safeLen);
             }
         }
 
         private void HighlightAllMatches(RichTextBox rtb, string searchStr, Color color, FontStyle style)
         {
             if (string.IsNullOrEmpty(searchStr)) return;
+            Font targetFont = (style == FontStyle.Bold && _monoBold != null) ? _monoBold : _monoRegular;
             int index = 0;
             while ((index = rtb.Find(searchStr, index, RichTextBoxFinds.None)) >= 0)
             {
                 rtb.SelectionStart = index;
                 rtb.SelectionLength = searchStr.Length;
                 rtb.SelectionColor = color;
-                if (style == FontStyle.Bold && _rtbBoldFont != null)
+                if (style != FontStyle.Regular && targetFont != null)
                 {
-                    try { rtb.SelectionFont = _rtbBoldFont; } catch { }
-                }
-                else if (style == FontStyle.Regular && _rtbRegularFont != null)
-                {
-                    try { rtb.SelectionFont = _rtbRegularFont; } catch { }
+                    rtb.SelectionFont = targetFont;
                 }
                 index += searchStr.Length;
             }
@@ -3266,9 +3315,25 @@ namespace DomainLockoutHelper
             }
             sb.AppendLine(string.Format("  {0,-26} | {1}", "Password Last Changed", pwdAgeStr));
 
-            string pwdExpStr = u.PasswordNeverExpires
-                ? "Never (Password Never Expires enabled)"
-                : (u.AccountExpires.HasValue ? string.Format("Account expires: {0:yyyy-MM-dd}", u.AccountExpires.Value) : "Subject to Active Directory Domain Policy");
+            string pwdExpStr;
+            if (u.PasswordNeverExpires)
+            {
+                pwdExpStr = "Never (Password Never Expires enabled)";
+            }
+            else if (u.MustChangePasswordAtNextLogon)
+            {
+                pwdExpStr = "Expired / Must change at next logon";
+            }
+            else if (u.PasswordExpires.HasValue)
+            {
+                pwdExpStr = u.PasswordExpires.Value < DateTime.Now
+                    ? string.Format("{0:yyyy-MM-dd HH:mm:ss} (EXPIRED)", u.PasswordExpires.Value)
+                    : u.PasswordExpires.Value.ToString("yyyy-MM-dd HH:mm:ss");
+            }
+            else
+            {
+                pwdExpStr = "Subject to Active Directory Domain Policy";
+            }
             sb.AppendLine(string.Format("  {0,-26} | {1}", "Password Expiry Status", pwdExpStr));
             sb.AppendLine(string.Format("  {0,-26} | {1}", "Account Expiration", u.AccountExpires.HasValue ? u.AccountExpires.Value.ToString("yyyy-MM-dd HH:mm:ss") : "Never"));
 
@@ -3277,11 +3342,28 @@ namespace DomainLockoutHelper
                 : "Default Domain Password Policy";
             sb.AppendLine(string.Format("  {0,-26} | {1}", "Password Policy (PSO)", policyDesc));
 
+            if (_domainPolicy != null)
+            {
+                string threshStr = _domainPolicy.LockoutThreshold.HasValue
+                    ? (_domainPolicy.LockoutThreshold.Value == 0 ? "0 (Account lockout disabled)" : _domainPolicy.LockoutThreshold.Value + " invalid attempts")
+                    : "(unknown)";
+                sb.AppendLine(string.Format("  {0,-26} | Threshold: {1} | Duration: {2} | Reset: {3}",
+                    "Domain Lockout Policy",
+                    threshStr,
+                    _domainPolicy.LockoutDurationText ?? "(unknown)",
+                    _domainPolicy.ObservationWindowText ?? "(unknown)"));
+                sb.AppendLine(string.Format("  {0,-26} | Max Age: {1} | Min Length: {2}",
+                    "Domain Password Policy",
+                    _domainPolicy.MaxPasswordAgeText ?? "(unknown)",
+                    _domainPolicy.MinPasswordLength.HasValue ? _domainPolicy.MinPasswordLength.Value.ToString() : "(unknown)"));
+            }
+
             // Check for previous unlock events (Event 4767) vs Automatic Policy Timer Expiration (FGPP / Domain)
             LockoutEventItem latestUnlock = u.Events.Find(ev => ev.EventId == 4767);
             LockoutEventItem latestLockout = u.Events.Find(ev => ev.EventId == 4740);
 
-            if (latestUnlock != null)
+            bool manualUnlockAfterLatestLock = (latestUnlock != null) && (latestLockout == null || latestUnlock.TimeCreated >= latestLockout.TimeCreated);
+            if (manualUnlockAfterLatestLock)
             {
                 sb.AppendLine(string.Format("  {0,-26} | {1} ({2:yyyy-MM-dd HH:mm:ss} on DC {3})",
                     "Last Unlocked By",
@@ -3292,7 +3374,17 @@ namespace DomainLockoutHelper
             }
             else if (!u.IsCurrentlyLocked && latestLockout != null)
             {
-                sb.AppendLine(string.Format("  {0,-26} | {1}", "Last Unlocked By", "(No 4767 unlock events in cached Security log)"));
+                if (latestUnlock != null)
+                {
+                    sb.AppendLine(string.Format("  {0,-26} | {1} ({2:yyyy-MM-dd HH:mm:ss} - predates latest lockout)",
+                        "Prior Manual Unlock",
+                        string.IsNullOrEmpty(latestUnlock.UnlockedBy) ? "(Administrator not recorded)" : latestUnlock.UnlockedBy,
+                        latestUnlock.TimeCreated));
+                }
+                else
+                {
+                    sb.AppendLine(string.Format("  {0,-26} | {1}", "Last Unlocked By", "(No 4767 unlock events in cached Security log)"));
+                }
                 sb.AppendLine(string.Format("  {0,-26} | AUTOMATIC UNLOCK via {1} (Lockout duration timer expired)",
                     "Unlock Resolution",
                     !string.IsNullOrEmpty(u.ResultantPSO) ? ("FGPP '" + u.ResultantPSO + "'") : "Domain Policy"));
@@ -3481,6 +3573,7 @@ namespace DomainLockoutHelper
 
             _rtbAccountDetails.Text = sb.ToString();
             HighlightRichText(_rtbAccountDetails, _isDarkMode);
+            _statusLabel.Text = string.Format("Selected {0}. Choose a caller computer in the middle column to inspect network status and sessions.", u.SamAccountName);
         }
 
         // -------------------------------------------------------------
@@ -3491,82 +3584,66 @@ namespace DomainLockoutHelper
         // -------------------------------------------------------------
         private void CallerSelectionChanged(object sender, EventArgs e)
         {
+            if (_suppressComputerSelection) return;
             if (_lstCallerComputers != null && _lstCallerComputers.SelectedItem != null)
             {
                 if (_lstNotableIPs != null && _lstNotableIPs.SelectedIndex != -1)
                 {
-                    _lstNotableIPs.SelectedIndexChanged -= NotableIpSelectionChanged;
-                    _lstNotableIPs.ClearSelected();
-                    _lstNotableIPs.SelectedIndexChanged += NotableIpSelectionChanged;
+                    _suppressComputerSelection = true;
+                    try { _lstNotableIPs.ClearSelected(); }
+                    finally { _suppressComputerSelection = false; }
                 }
 
                 CallerComputerItem compItem = _lstCallerComputers.SelectedItem as CallerComputerItem;
                 if (compItem == null) return;
 
                 _selectedComputer = compItem.ComputerName;
-                _btnRebootComputer.Enabled = true;
+                _btnRebootComputer.Enabled = IsValidHostTarget(_selectedComputer) && !IsIpAddress(_selectedComputer);
 
-                int clickSeq = ++_quserLoadSeq;
-                List<string> fallbacks = new List<string>();
-                if (compItem.AssociatedIPs != null && compItem.AssociatedIPs.Count > 0)
-                {
-                    foreach (string assocIp in compItem.AssociatedIPs)
-                    {
-                        if (!string.IsNullOrEmpty(assocIp)) fallbacks.Add(assocIp);
-                    }
-                }
-                if (!string.IsNullOrEmpty(_selectedComputer) && !_selectedComputer.Contains(".") && !string.IsNullOrEmpty(_domainName) && !_domainName.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
-                {
-                    fallbacks.Add(_selectedComputer.Trim().TrimEnd('$', '.') + "." + _domainName);
-                }
-                RenderComputerAdDetails(_selectedComputer, clickSeq);
-                QueryQUserAsync(_selectedComputer, clickSeq, fallbacks);
+                RenderComputerAdDetails(_selectedComputer, null);
+                QueryQUserAsync(_selectedComputer);
             }
         }
 
         private void NotableIpSelectionChanged(object sender, EventArgs e)
         {
+            if (_suppressComputerSelection) return;
             if (_lstNotableIPs != null && _lstNotableIPs.SelectedItem != null)
             {
                 if (_lstCallerComputers != null && _lstCallerComputers.SelectedIndex != -1)
                 {
-                    _lstCallerComputers.SelectedIndexChanged -= CallerSelectionChanged;
-                    _lstCallerComputers.ClearSelected();
-                    _lstCallerComputers.SelectedIndexChanged += CallerSelectionChanged;
+                    _suppressComputerSelection = true;
+                    try { _lstCallerComputers.ClearSelected(); }
+                    finally { _suppressComputerSelection = false; }
                 }
 
                 CallerComputerItem ipItem = _lstNotableIPs.SelectedItem as CallerComputerItem;
                 if (ipItem == null) return;
 
-                // Preserve full resolved FQDN for cross-domain/VPN RPC; fall back to short NetBIOS name and raw IP if needed
+                // Determine target for QUSER / AD inspection: use resolved hostname if valid, else IP address
+                string resolvedShort = null;
                 string targetHost = ipItem.ComputerName;
-                List<string> fallbacks = new List<string>();
                 if (!string.IsNullOrEmpty(ipItem.ResolvedHostname) && !ipItem.ResolvedHostname.StartsWith("("))
                 {
-                    targetHost = ipItem.ResolvedHostname.Trim();
-                    if (targetHost.Contains(".") && !Regex.IsMatch(targetHost, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"))
-                    {
-                        string shortHost = targetHost.Split('.')[0].Trim();
-                        if (!string.IsNullOrEmpty(shortHost)) fallbacks.Add(shortHost);
-                    }
-                    if (!string.Equals(targetHost, ipItem.ComputerName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        fallbacks.Add(ipItem.ComputerName);
-                    }
+                    resolvedShort = ipItem.ResolvedHostname.Contains(".") ? ipItem.ResolvedHostname.Split('.')[0] : ipItem.ResolvedHostname;
+                    targetHost = resolvedShort;
                 }
 
                 _selectedComputer = targetHost;
-                _btnRebootComputer.Enabled = true;
+                _btnRebootComputer.Enabled = IsValidHostTarget(_selectedComputer) && !IsIpAddress(_selectedComputer);
 
-                int clickSeq = ++_quserLoadSeq;
-                RenderComputerAdDetails(ipItem.ComputerName, clickSeq);
-                QueryQUserAsync(_selectedComputer, clickSeq, fallbacks);
+                RenderComputerAdDetails(ipItem.ComputerName, resolvedShort);
+                QueryQUserAsync(_selectedComputer);
+                _statusLabel.Text = IsIpAddress(_selectedComputer)
+                    ? string.Format("Selected Notable IP {0} (unresolved hostname). QUSER skipped.", ipItem.ComputerName)
+                    : string.Format("Selected Notable IP {0} (Targeting: {1}). Querying QUSER session status...", ipItem.ComputerName, _selectedComputer);
             }
         }
 
-        private void RenderComputerAdDetails(string computerName, int detailSeq)
+        private void RenderComputerAdDetails(string computerName, string resolvedTargetHost)
         {
             _rtbComputerDetails.Text = string.Format("Querying network status, DNS, and reverse PTR lookup for '{0}'...", computerName);
+            int seq = Interlocked.Increment(ref _computerQuerySeq);
 
             List<string> associatedIps = null;
             if (_lstCallerComputers != null && _lstCallerComputers.SelectedItem != null)
@@ -3578,9 +3655,14 @@ namespace DomainLockoutHelper
                 }
             }
 
+            string adDomainSnapshot = !string.IsNullOrEmpty(_pdcName)
+                ? _pdcName
+                : (!string.IsNullOrEmpty(_domainName) && !_domainName.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+                    ? _domainName
+                    : (!string.IsNullOrEmpty(_customDomain) ? _customDomain : Environment.GetEnvironmentVariable("USERDNSDOMAIN")));
+
             ThreadPool.QueueUserWorkItem(state =>
             {
-                if (this.IsDisposed || detailSeq != _quserLoadSeq) return;
                 string infoText;
                 try
                 {
@@ -3591,19 +3673,31 @@ namespace DomainLockoutHelper
                     string resolvedHostname = "(Resolving reverse DNS...)";
                     string resolvedIp = "(Resolving...)";
                     string pingStatus = "Unknown";
-                    bool isIpInput = Regex.IsMatch(targetHost, @"^\d+\.\d+\.\d+\.\d+$");
+                    bool isIpInput = IsIpAddress(targetHost);
 
-                    // 1. Reverse DNS / Forward DNS resolution (timeout bounded)
+                    // 1. Reverse DNS / Forward DNS resolution (nslookup equivalent)
                     try
                     {
                         IPAddress addr;
                         if (IPAddress.TryParse(targetHost, out addr))
                         {
                             resolvedIp = targetHost;
-                            string ptrHost = ResolvePtrWithTimeout(targetHost, 1500);
-                            resolvedHostname = !string.IsNullOrEmpty(ptrHost)
-                                ? ptrHost
-                                : "(No PTR hostname record registered in DNS)";
+                            try
+                            {
+                                IPHostEntry entry = Dns.GetHostEntry(addr);
+                                if (entry != null && !string.IsNullOrEmpty(entry.HostName))
+                                {
+                                    resolvedHostname = entry.HostName;
+                                }
+                                else
+                                {
+                                    resolvedHostname = "(No PTR hostname record registered in DNS)";
+                                }
+                            }
+                            catch
+                            {
+                                resolvedHostname = "(Reverse DNS / PTR lookup failed - no hostname found for this IP)";
+                            }
                         }
                         else
                         {
@@ -3653,26 +3747,34 @@ namespace DomainLockoutHelper
                         pingStatus = "OFFLINE / UNREACHABLE (Host unreachable or ICMP blocked by firewall)";
                     }
 
-                    if (this.IsDisposed || detailSeq != _quserLoadSeq) return;
+                    string infrastructureNote;
+                    if (isIpInput && !string.IsNullOrEmpty(resolvedTargetHost))
+                    {
+                        infrastructureNote = string.Format("\r\n\r\n[RESOLVED HOST NOTICE]:\r\n  Reverse DNS mapped this IP to '{0}'. Querying QUSER sessions against '{0}' on the right panel.", resolvedTargetHost);
+                    }
+                    else if (isIpInput)
+                    {
+                        infrastructureNote = "\r\n\r\n[INFRASTRUCTURE / ENDPOINT NOTICE]:\r\n  This item represents a network IP address (e.g., firewall, RADIUS server, VPN gateway, or network appliance) without a resolved Windows hostname. QUSER session queries are skipped.";
+                    }
+                    else
+                    {
+                        infrastructureNote = "\r\n\r\nActive and disconnected user sessions on this machine can be queried on the right panel via QUSER.";
+                    }
 
                     // 3. Active Directory Computer Object Inspection (Classification & Operating System)
                     string adComputerInfo = "";
-                    bool foundInAd = false;
                     string compLookupName = isIpInput
                         ? (!string.IsNullOrEmpty(resolvedHostname) && !resolvedHostname.StartsWith("(") && resolvedHostname.Contains(".") ? resolvedHostname.Split('.')[0] : resolvedHostname)
                         : (targetHost.Contains(".") ? targetHost.Split('.')[0] : targetHost);
 
-                    if (!string.IsNullOrEmpty(compLookupName) && !Regex.IsMatch(compLookupName, @"^\d+\.\d+\.\d+\.\d+$") && !compLookupName.StartsWith("("))
+                    if (!string.IsNullOrEmpty(compLookupName) && !IsIpAddress(compLookupName) && !compLookupName.StartsWith("("))
                     {
                         try
                         {
-                            string adDomain = !string.IsNullOrEmpty(_domainName) && !_domainName.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
-                                ? _domainName
-                                : Environment.GetEnvironmentVariable("USERDNSDOMAIN");
-                            using (DirectoryEntry root = CreateLdapRootEntry(adDomain))
+                            using (DirectoryEntry root = CreateLdapRootEntry(adDomainSnapshot))
                             using (DirectorySearcher searcher = new DirectorySearcher(root))
                             {
-                                searcher.Filter = string.Format("(&(objectCategory=computer)(sAMAccountName={0}$))", AppDomainHelper.EscapeLdapFilterValue(compLookupName));
+                                searcher.Filter = string.Format("(&(objectCategory=computer)(sAMAccountName={0}$))", EscapeLdapFilter(compLookupName));
                                 searcher.PropertiesToLoad.Add("operatingSystem");
                                 searcher.PropertiesToLoad.Add("operatingSystemVersion");
                                 searcher.PropertiesToLoad.Add("description");
@@ -3684,7 +3786,6 @@ namespace DomainLockoutHelper
                                 SearchResult sr = searcher.FindOne();
                                 if (sr != null)
                                 {
-                                    foundInAd = true;
                                     string os = sr.Properties.Contains("operatingSystem") && sr.Properties["operatingSystem"].Count > 0 ? sr.Properties["operatingSystem"][0].ToString() : "Windows (Unknown Version)";
                                     string osVer = sr.Properties.Contains("operatingSystemVersion") && sr.Properties["operatingSystemVersion"].Count > 0 ? sr.Properties["operatingSystemVersion"][0].ToString() : "";
                                     string desc = sr.Properties.Contains("description") && sr.Properties["description"].Count > 0 ? sr.Properties["description"][0].ToString() : "(None)";
@@ -3733,10 +3834,6 @@ namespace DomainLockoutHelper
                         catch { }
                     }
 
-                    string infrastructureNote = (isIpInput && !foundInAd)
-                        ? "\r\n\r\n[IP TARGET NOTICE]:\r\n  QUSER remote session query is still attempted in the right panel if Windows RPC is reachable on this IP."
-                        : "\r\n\r\nActive and disconnected user sessions on this machine are queried in the right panel via QUSER.";
-
                     string associatedIpLine = "";
                     if (associatedIps != null && associatedIps.Count > 0)
                     {
@@ -3768,730 +3865,169 @@ namespace DomainLockoutHelper
                     infoText = string.Format("Computer: {0}\r\n\r\nNotice: {1}", computerName, ex.Message);
                 }
 
-                if (this.IsDisposed || detailSeq != _quserLoadSeq) return;
-                try
+                SafeBeginInvoke((Action)(() =>
                 {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (this.IsDisposed || detailSeq != _quserLoadSeq) return;
-                        _rtbComputerDetails.Text = infoText;
-                        HighlightRichText(_rtbComputerDetails, _isDarkMode);
-                    }));
-                }
-                catch { }
+                    if (seq != _computerQuerySeq) return;
+                    _rtbComputerDetails.Text = infoText;
+                    HighlightRichText(_rtbComputerDetails, _isDarkMode);
+                }));
             });
         }
 
         // -------------------------------------------------------------
-        // QUERY SESSIONS VIA QUSER (WITH 10-SECOND RPC TIMEOUT & FALLBACK)
+        // QUERY SESSIONS VIA QUSER (WITH 10-SECOND RPC TIMEOUT)
         // -------------------------------------------------------------
-        private static string ResolveSystemToolPath(string exeName)
-        {
-            try
-            {
-                if (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess)
-                {
-                    string sysNative = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Sysnative");
-                    string nativePath = Path.Combine(sysNative, exeName);
-                    if (File.Exists(nativePath)) return nativePath;
-                }
-            }
-            catch { }
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), exeName);
-        }
-
-        private static string CleanQUserTarget(string rawTarget)
-        {
-            if (string.IsNullOrEmpty(rawTarget)) return "";
-            string clean = rawTarget.Trim();
-            if (clean.StartsWith("IP: ", StringComparison.OrdinalIgnoreCase))
-            {
-                clean = clean.Substring(4).Trim();
-            }
-            if (clean.StartsWith("\\\\"))
-            {
-                clean = clean.Substring(2).Trim();
-            }
-            clean = clean.TrimEnd('$', '.');
-            return clean;
-        }
-
-        private static bool IsLocalMachineTarget(string target)
-        {
-            if (string.IsNullOrEmpty(target)) return false;
-            string localShort = Environment.MachineName ?? "";
-            if (string.Equals(target, "localhost", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(target, "127.0.0.1", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-            if (!string.IsNullOrEmpty(localShort))
-            {
-                if (string.Equals(target, localShort, StringComparison.OrdinalIgnoreCase) ||
-                    target.StartsWith(localShort + ".", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static bool IsQUserAccessDenied(string errorText)
-        {
-            if (string.IsNullOrEmpty(errorText)) return false;
-            return errorText.IndexOf("Access is denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   errorText.IndexOf("Error 5", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   errorText.IndexOf("Error [5]", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static bool IsQUserTimeoutOrRpcUnavailable(string errorText)
-        {
-            if (string.IsNullOrEmpty(errorText)) return false;
-            return errorText.IndexOf("timed out", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   errorText.IndexOf("Error 1722", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   errorText.IndexOf("Error [1722]", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   errorText.IndexOf("RPC server is unavailable", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   errorText.IndexOf("network path was not found", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static bool ExecuteProcessWithCapture(string exePath, string arguments, int timeoutMs, out int exitCode, out string stdout, out string stderr, out string startError)
-        {
-            exitCode = -1;
-            stdout = "";
-            stderr = "";
-            startError = null;
-            try
-            {
-                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
-                {
-                    startError = "System utility not found: " + (exePath ?? "(null)");
-                    return false;
-                }
-
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = exePath;
-                psi.Arguments = arguments ?? "";
-                psi.CreateNoWindow = true;
-                psi.UseShellExecute = false;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
-
-                StringBuilder outSb = new StringBuilder();
-                StringBuilder errSb = new StringBuilder();
-                using (ManualResetEvent outDone = new ManualResetEvent(false))
-                using (ManualResetEvent errDone = new ManualResetEvent(false))
-                using (Process proc = Process.Start(psi))
-                {
-                    if (proc == null)
-                    {
-                        startError = "Failed to start " + Path.GetFileName(exePath) + ".";
-                        return false;
-                    }
-
-                    proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
-                    {
-                        if (e.Data == null)
-                        {
-                            try { outDone.Set(); } catch { }
-                            return;
-                        }
-                        lock (outSb) { outSb.AppendLine(e.Data); }
-                    };
-                    proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
-                    {
-                        if (e.Data == null)
-                        {
-                            try { errDone.Set(); } catch { }
-                            return;
-                        }
-                        lock (errSb) { errSb.AppendLine(e.Data); }
-                    };
-                    proc.BeginOutputReadLine();
-                    proc.BeginErrorReadLine();
-
-                    if (!proc.WaitForExit(timeoutMs))
-                    {
-                        try { proc.CancelOutputRead(); } catch { }
-                        try { proc.CancelErrorRead(); } catch { }
-                        try { proc.Kill(); } catch { }
-                        startError = string.Format("{0} timed out after {1}s. Host may be offline or firewall/RPC is blocking remote session queries.", Path.GetFileName(exePath).ToUpperInvariant(), Math.Max(1, timeoutMs / 1000));
-                        return false;
-                    }
-
-                    outDone.WaitOne(1000);
-                    errDone.WaitOne(1000);
-                    exitCode = proc.ExitCode;
-
-                    lock (outSb) { stdout = outSb.ToString(); }
-                    lock (errSb) { stderr = errSb.ToString().Trim(); }
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                startError = ex.Message;
-                return false;
-            }
-        }
-
-        private static bool TryExecuteQUser(string quserExe, string hostTarget, string targetAccount, bool queryLocalDirect, out List<QUserSessionItem> sessions, out string errText, out string diagNote)
-        {
-            sessions = new List<QUserSessionItem>();
-            errText = null;
-            diagNote = null;
-
-            int exitCode;
-            string output;
-            string stderr;
-            string startErr;
-            string args = queryLocalDirect ? "" : ("/server:" + hostTarget);
-            if (!ExecuteProcessWithCapture(quserExe, args, 2500, out exitCode, out output, out stderr, out startErr))
-            {
-                errText = startErr;
-                return false;
-            }
-
-            string combined = (output ?? "") + "\r\n" + (stderr ?? "");
-            if (Regex.IsMatch(combined, "(?i)no user exists|no session exists|there are no users"))
-            {
-                diagNote = "QUSER: No User exists";
-                return true;
-            }
-
-            int nonHeaderLines = 0;
-            string firstUnparsed = null;
-            if (!string.IsNullOrWhiteSpace(output))
-            {
-                string[] lines = output.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (string line in lines)
-                {
-                    string trimmed = line.Trim();
-                    if (string.IsNullOrEmpty(trimmed)) continue;
-                    if (trimmed.StartsWith("USERNAME", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (trimmed.StartsWith(">")) trimmed = trimmed.Substring(1).Trim();
-                    nonHeaderLines++;
-
-                    Match m = Regex.Match(trimmed, @"^\s*(?<user>\S+)(?:\s+(?<sess>\S+))?\s+(?<id>\d+)\s+(?<state>\S+)\s+(?<idle>\S+)(?:\s+(?<logon>.*))?$");
-                    if (m.Success)
-                    {
-                        string uName = m.Groups["user"].Value;
-                        string cleanQUser = uName.Contains("\\") ? uName.Substring(uName.LastIndexOf('\\') + 1) : uName;
-                        bool isTarget = !string.IsNullOrEmpty(targetAccount) &&
-                            (string.Equals(uName, targetAccount, StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(cleanQUser, targetAccount, StringComparison.OrdinalIgnoreCase));
-
-                        sessions.Add(new QUserSessionItem
-                        {
-                            UserName = uName,
-                            SessionName = m.Groups["sess"].Value,
-                            SessionId = m.Groups["id"].Value,
-                            State = m.Groups["state"].Value,
-                            IdleTime = m.Groups["idle"].Value,
-                            LogonTime = m.Groups["logon"].Value.Trim(),
-                            IsTargetUser = isTarget
-                        });
-                    }
-                    else if (firstUnparsed == null)
-                    {
-                        firstUnparsed = trimmed;
-                    }
-                }
-            }
-
-            if (sessions.Count > 0)
-            {
-                return true;
-            }
-
-            if (exitCode != 0 || !string.IsNullOrWhiteSpace(stderr))
-            {
-                string rawErr = !string.IsNullOrWhiteSpace(stderr)
-                    ? stderr
-                    : (!string.IsNullOrWhiteSpace(output) ? output : string.Format("quser.exe exited with code {0}.", exitCode));
-                errText = Regex.Replace(rawErr, @"\s+", " ").Trim();
-                return false;
-            }
-
-            if (nonHeaderLines > 0 && !string.IsNullOrEmpty(firstUnparsed))
-            {
-                errText = "QUSER output format unrecognized: " + firstUnparsed;
-                return false;
-            }
-
-            errText = string.Format("QUSER returned empty output (ExitCode {0}).", exitCode);
-            return false;
-        }
-
-        private static bool TryExecuteQWinsta(string qwinstaExe, string hostTarget, string targetAccount, bool queryLocalDirect, out List<QUserSessionItem> sessions, out int systemSessionCount, out string errText)
-        {
-            sessions = new List<QUserSessionItem>();
-            systemSessionCount = 0;
-            errText = null;
-
-            int exitCode;
-            string output;
-            string stderr;
-            string startErr;
-            string args = queryLocalDirect ? "" : ("/server:" + hostTarget);
-            if (!ExecuteProcessWithCapture(qwinstaExe, args, 2500, out exitCode, out output, out stderr, out startErr))
-            {
-                errText = startErr;
-                return false;
-            }
-
-            if (!string.IsNullOrWhiteSpace(output))
-            {
-                string[] lines = output.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (string line in lines)
-                {
-                    string trimmed = line.Trim();
-                    if (string.IsNullOrEmpty(trimmed)) continue;
-                    if (trimmed.StartsWith("SESSIONNAME", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (trimmed.StartsWith(">")) trimmed = trimmed.Substring(1).Trim();
-
-                    Match m = Regex.Match(trimmed, @"^\s*(?:(?<first>\S+)\s+)?(?<second>\S+)\s+(?<id>\d+)\s+(?<state>\S+)(?:\s+(?<rest>.*))?$");
-                    if (!m.Success) continue;
-
-                    string first = m.Groups["first"].Value;
-                    string second = m.Groups["second"].Value;
-                    string sid = m.Groups["id"].Value;
-                    string stateVal = m.Groups["state"].Value;
-
-                    string sessName;
-                    string uName;
-                    if (!string.IsNullOrEmpty(first))
-                    {
-                        sessName = first;
-                        uName = second;
-                    }
-                    else
-                    {
-                        string low = second.ToLowerInvariant();
-                        if (low == "services" || low == "console" || low.StartsWith("rdp-tcp") || low.StartsWith("ica-tcp") || low.StartsWith("rdp-sxs"))
-                        {
-                            systemSessionCount++;
-                            continue;
-                        }
-                        sessName = "";
-                        uName = second;
-                    }
-
-                    string cleanQUser = uName.Contains("\\") ? uName.Substring(uName.LastIndexOf('\\') + 1) : uName;
-                    bool isTarget = !string.IsNullOrEmpty(targetAccount) &&
-                        (string.Equals(uName, targetAccount, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(cleanQUser, targetAccount, StringComparison.OrdinalIgnoreCase));
-
-                    sessions.Add(new QUserSessionItem
-                    {
-                        UserName = uName,
-                        SessionName = sessName,
-                        SessionId = sid,
-                        State = stateVal,
-                        IdleTime = "-",
-                        LogonTime = "(Detected via qwinsta)",
-                        IsTargetUser = isTarget
-                    });
-                }
-            }
-
-            if (sessions.Count > 0 || systemSessionCount > 0)
-            {
-                return true;
-            }
-
-            if (exitCode != 0 || !string.IsNullOrWhiteSpace(stderr))
-            {
-                string rawErr = !string.IsNullOrWhiteSpace(stderr)
-                    ? stderr
-                    : (!string.IsNullOrWhiteSpace(output) ? output : string.Format("qwinsta.exe exited with code {0}.", exitCode));
-                errText = Regex.Replace(rawErr, @"\s+", " ").Trim();
-            }
-            return false;
-        }
-
-        private bool TryQuerySessionsFromEventLog(string targetServer, string targetAccount, out List<QUserSessionItem> sessions, out string diagNote)
-        {
-            sessions = new List<QUserSessionItem>();
-            diagNote = null;
-
-            try
-            {
-                using (EventLogSession evSession = CreateEventLogSession(targetServer))
-                {
-                    DateTime bootCutoff = DateTime.Now.AddDays(-7);
-                    try
-                    {
-                        EventLogQuery bootQ = new EventLogQuery("System", PathType.LogName, "*[System[(EventID=6005)]]");
-                        bootQ.ReverseDirection = true;
-                        bootQ.Session = evSession;
-                        using (EventLogReader bootR = new EventLogReader(bootQ))
-                        {
-                            using (EventRecord bootEvt = bootR.ReadEvent())
-                            {
-                                if (bootEvt != null && bootEvt.TimeCreated.HasValue)
-                                {
-                                    DateTime bt = bootEvt.TimeCreated.Value;
-                                    if (bt > bootCutoff) bootCutoff = bt;
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-
-                    EventLogQuery lsmQ = new EventLogQuery(
-                        "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
-                        PathType.LogName,
-                        "*[System[(EventID=21 or EventID=23 or EventID=24 or EventID=25)]]");
-                    lsmQ.ReverseDirection = true;
-                    lsmQ.Session = evSession;
-
-                    HashSet<string> seenSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    Stopwatch sw = Stopwatch.StartNew();
-                    int inspected = 0;
-
-                    using (EventLogReader r = new EventLogReader(lsmQ))
-                    {
-                        EventRecord rec;
-                        while ((rec = r.ReadEvent()) != null)
-                        {
-                            using (rec)
-                            {
-                                inspected++;
-                                if (inspected > 80 || sw.ElapsedMilliseconds > 1500) break;
-                                if (rec.TimeCreated.HasValue && rec.TimeCreated.Value < bootCutoff) break;
-
-                                string xml = "";
-                                try { xml = rec.ToXml(); } catch { continue; }
-                                if (string.IsNullOrEmpty(xml)) continue;
-
-                                Match mSid = Regex.Match(xml, @"<SessionID>(\d+)</SessionID>", RegexOptions.IgnoreCase);
-                                if (!mSid.Success) continue;
-                                string sid = mSid.Groups[1].Value;
-                                if (seenSids.Contains(sid)) continue;
-                                seenSids.Add(sid);
-
-                                if (rec.Id == 23) continue; // Closed/logged off
-
-                                Match mUser = Regex.Match(xml, @"<User>([^<]+)</User>", RegexOptions.IgnoreCase);
-                                if (!mUser.Success) continue;
-                                string rawUser = mUser.Groups[1].Value.Trim();
-                                if (string.IsNullOrEmpty(rawUser) ||
-                                    rawUser.StartsWith("NT AUTHORITY\\", StringComparison.OrdinalIgnoreCase) ||
-                                    rawUser.StartsWith("Window Manager\\", StringComparison.OrdinalIgnoreCase) ||
-                                    rawUser.StartsWith("Font Driver Host\\", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    continue;
-                                }
-
-                                Match mAddr = Regex.Match(xml, @"<Address>([^<]*)</Address>", RegexOptions.IgnoreCase);
-                                string addr = mAddr.Success ? mAddr.Groups[1].Value.Trim() : "";
-                                string cleanUser = rawUser.Contains("\\") ? rawUser.Substring(rawUser.LastIndexOf('\\') + 1) : rawUser;
-                                bool isTarget = !string.IsNullOrEmpty(targetAccount) &&
-                                    (string.Equals(rawUser, targetAccount, StringComparison.OrdinalIgnoreCase) ||
-                                     string.Equals(cleanUser, targetAccount, StringComparison.OrdinalIgnoreCase));
-
-                                string stateLabel = (rec.Id == 24) ? "Disc (Log)" : "Active (Log)";
-                                string timeStr = rec.TimeCreated.HasValue ? rec.TimeCreated.Value.ToString("g") : "";
-
-                                sessions.Add(new QUserSessionItem
-                                {
-                                    UserName = cleanUser,
-                                    SessionName = string.IsNullOrEmpty(addr) ? "console" : "rdp",
-                                    SessionId = sid,
-                                    State = stateLabel,
-                                    IdleTime = string.IsNullOrEmpty(addr) ? "Console" : addr,
-                                    LogonTime = string.Format("{0} (LSM Event {1})", timeStr, rec.Id),
-                                    IsTargetUser = isTarget
-                                });
-                            }
-                        }
-                    }
-
-                    diagNote = string.Format("LSM EventLog checked ({0} event(s), {1} active/disc)", inspected, sessions.Count);
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                diagNote = "LSM EventLog: " + ex.Message;
-                return false;
-            }
-        }
-
-        private void QueryQUserAsync(string computerName, int? sharedSeq = null, IEnumerable<string> fallbackTargets = null)
+        private void QueryQUserAsync(string computerName)
         {
             if (string.IsNullOrEmpty(computerName)) return;
 
-            int qSeq = sharedSeq.HasValue ? sharedSeq.Value : ++_quserLoadSeq;
-            string cleanHost = CleanQUserTarget(computerName);
-
-            if (!AppDomainHelper.IsValidRemoteTarget(cleanHost))
+            bool isIpAddress = IsIpAddress(computerName) || computerName.StartsWith("IP: ", StringComparison.OrdinalIgnoreCase);
+            if (isIpAddress)
             {
+                Interlocked.Increment(ref _quserQuerySeq);
                 _lvSessions.Items.Clear();
+                _selectedSession = null;
                 _btnLogoffUser.Enabled = false;
                 _btnLogoffUser.Text = "LOG OFF USER SESSION";
-                _isQuserBusy = false;
-                UpdateProgressBarVisibility();
-                _statusLabel.Text = string.Format("Skipped QUSER for '{0}' (invalid remote hostname/IP characters).", computerName);
+                _progressBar.Visible = false;
+                _statusLabel.Text = string.Format("Selected IP address {0}. QUSER remote session query skipped (IP/server infrastructure).", computerName);
                 return;
             }
 
-            List<string> candidates = new List<string>();
-            candidates.Add(cleanHost);
-            if (fallbackTargets != null)
+            if (!IsValidHostTarget(computerName))
             {
-                foreach (string rawFb in fallbackTargets)
-                {
-                    if (candidates.Count >= 2) break;
-                    string fb = CleanQUserTarget(rawFb);
-                    if (!string.IsNullOrEmpty(fb) &&
-                        AppDomainHelper.IsValidRemoteTarget(fb) &&
-                        !candidates.Exists(c => string.Equals(c, fb, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        candidates.Add(fb);
-                    }
-                }
+                Interlocked.Increment(ref _quserQuerySeq);
+                _lvSessions.Items.Clear();
+                _selectedSession = null;
+                _btnLogoffUser.Enabled = false;
+                _btnLogoffUser.Text = "LOG OFF USER SESSION";
+                _progressBar.Visible = false;
+                _statusLabel.Text = string.Format("QUSER skipped: '{0}' is not a valid hostname.", computerName);
+                return;
             }
 
+            int seq = Interlocked.Increment(ref _quserQuerySeq);
             string targetAccount = _selectedUser != null ? _selectedUser.SamAccountName : "";
+            bool usingCustomCreds = _useCustomCredentials;
 
             _lvSessions.Items.Clear();
+            _selectedSession = null;
             _btnLogoffUser.Enabled = false;
             _btnLogoffUser.Text = "LOG OFF USER SESSION";
-            _isQuserBusy = true;
-            UpdateProgressBarVisibility();
-            _statusLabel.Text = string.Format("Querying active and disconnected sessions on {0} via QUSER (2.5s timeout)...", cleanHost);
+            _progressBar.Visible = true;
+            _statusLabel.Text = string.Format("Querying active and disconnected sessions on {0} via QUSER (10s timeout)...", computerName);
 
             ThreadPool.QueueUserWorkItem(state =>
             {
-                string quserExe = ResolveSystemToolPath("quser.exe");
-                string qwinstaExe = ResolveSystemToolPath("qwinsta.exe");
-
                 List<QUserSessionItem> sessions = new List<QUserSessionItem>();
-                List<string> traceNotes = new List<string>();
-                string firstError = null;
-                string lastError = null;
-                string zeroTarget = null;
-                string zeroDiag = null;
-                string usedTarget = cleanHost;
-                bool ok = false;
+                string error = null;
 
-                for (int i = 0; i < candidates.Count; i++)
-                {
-                    if (this.IsDisposed || qSeq != _quserLoadSeq) return;
-                    string candidate = candidates[i];
-                    List<QUserSessionItem> curSessions;
-                    string curError;
-                    string curDiag;
-
-                    bool curOk = TryExecuteQUser(quserExe, candidate, targetAccount, false, out curSessions, out curError, out curDiag);
-
-                    // If targeting local workstation/server via remote RPC fails, query local Terminal Services directly
-                    if ((!curOk || (curOk && curSessions.Count == 0)) && IsLocalMachineTarget(candidate))
-                    {
-                        List<QUserSessionItem> localSessions;
-                        string localError;
-                        string localDiag;
-                        if (TryExecuteQUser(quserExe, candidate, targetAccount, true, out localSessions, out localError, out localDiag))
-                        {
-                            if (!curOk || localSessions.Count > 0)
-                            {
-                                curSessions = localSessions;
-                                curError = null;
-                                curDiag = localDiag;
-                                curOk = true;
-                            }
-                        }
-                    }
-
-                    // Only cross-check qwinsta if quser actually reached the host (skip if RPC timed out / unavailable)
-                    if ((!curOk && !IsQUserTimeoutOrRpcUnavailable(curError)) || (curOk && curSessions.Count == 0))
-                    {
-                        bool tryLocalQwinsta = IsLocalMachineTarget(candidate);
-                        List<QUserSessionItem> qwSessions;
-                        int qwSysCount;
-                        string qwErr;
-                        bool qwOk = TryExecuteQWinsta(qwinstaExe, candidate, targetAccount, false, out qwSessions, out qwSysCount, out qwErr);
-
-                        if (!qwOk && tryLocalQwinsta)
-                        {
-                            List<QUserSessionItem> qwLocalSessions;
-                            int qwLocalSys;
-                            string qwLocalErr;
-                            if (TryExecuteQWinsta(qwinstaExe, candidate, targetAccount, true, out qwLocalSessions, out qwLocalSys, out qwLocalErr))
-                            {
-                                qwSessions = qwLocalSessions;
-                                qwSysCount = qwLocalSys;
-                                qwOk = true;
-                                qwErr = null;
-                            }
-                        }
-
-                        if (qwOk && qwSessions.Count > 0)
-                        {
-                            curSessions = qwSessions;
-                            curError = null;
-                            curOk = true;
-                        }
-                        else if (qwOk && qwSysCount > 0)
-                        {
-                            string baseNote = !string.IsNullOrEmpty(curDiag) ? curDiag : (!string.IsNullOrEmpty(curError) ? curError : "QUSER: 0 users");
-                            curDiag = string.Format("{0}; QWINSTA: {1} system/listener session(s)", baseNote, qwSysCount);
-                            curOk = true;
-                        }
-                        else if (!string.IsNullOrEmpty(qwErr))
-                        {
-                            traceNotes.Add(candidate + " qwinsta: " + qwErr);
-                        }
-                    }
-
-                    if (curOk && curSessions.Count > 0)
-                    {
-                        sessions = curSessions;
-                        usedTarget = candidate;
-                        ok = true;
-                        break;
-                    }
-                    else if (curOk)
-                    {
-                        if (zeroTarget == null)
-                        {
-                            zeroTarget = candidate;
-                            zeroDiag = !string.IsNullOrEmpty(curDiag) ? curDiag : "0 active or disconnected sessions reported";
-                        }
-                        traceNotes.Add(candidate + ": " + (curDiag ?? "0 sessions"));
-                        break;
-                    }
-                    else if (!string.IsNullOrEmpty(curError))
-                    {
-                        traceNotes.Add(candidate + ": " + curError);
-                        if (firstError == null) firstError = curError;
-                        lastError = curError;
-                        if (IsQUserAccessDenied(curError))
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                // Fallback: if QUSER/QWINSTA found 0 sessions (or hit Access Denied on an online host), check TerminalServices-LocalSessionManager Event Log
-                if (!ok && (!IsQUserTimeoutOrRpcUnavailable(firstError) || zeroTarget != null) && !this.IsDisposed && qSeq == _quserLoadSeq)
-                {
-                    string evTarget = !string.IsNullOrEmpty(zeroTarget) ? zeroTarget : cleanHost;
-                    List<QUserSessionItem> evSessions;
-                    string evDiag;
-                    if (TryQuerySessionsFromEventLog(evTarget, targetAccount, out evSessions, out evDiag))
-                    {
-                        if (evSessions.Count > 0)
-                        {
-                            sessions = evSessions;
-                            usedTarget = evTarget;
-                            ok = true;
-                        }
-                        else if (!string.IsNullOrEmpty(evDiag))
-                        {
-                            traceNotes.Add(evTarget + " " + evDiag);
-                            if (!string.IsNullOrEmpty(zeroDiag)) zeroDiag = zeroDiag + "; " + evDiag;
-                        }
-                    }
-                    else if (!string.IsNullOrEmpty(evDiag))
-                    {
-                        traceNotes.Add(evTarget + " " + evDiag);
-                    }
-                }
-
-                if (!ok && zeroTarget != null)
-                {
-                    usedTarget = zeroTarget;
-                    ok = true;
-                }
-
-                string combinedTrace = traceNotes.Count > 0 ? string.Join(" | ", traceNotes.ToArray()) : "";
-                string finalError = null;
-                if (!ok)
-                {
-                    finalError = !string.IsNullOrEmpty(firstError) ? firstError : (!string.IsNullOrEmpty(lastError) ? lastError : "Unable to query sessions via QUSER.");
-                    if (IsQUserAccessDenied(finalError))
-                    {
-                        finalError += " (Ensure AllowRemoteRPC=1 or local admin permissions on target).";
-                    }
-                }
-
-                if (this.IsDisposed) return;
                 try
                 {
-                    this.BeginInvoke((Action)(() =>
+                    string quserExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "quser.exe");
+                    string output;
+                    string stderr;
+                    int exitCode;
+                    bool timedOut;
+
+                    RunProcessWithTimeout(quserExe, "/server:" + computerName, 10000, out output, out stderr, out exitCode, out timedOut);
+
+                    if (timedOut)
                     {
-                        if (this.IsDisposed || qSeq != _quserLoadSeq) return;
-                        _isQuserBusy = false;
-                        UpdateProgressBarVisibility();
-                        _lvSessions.Items.Clear();
-
-                        if (ok)
+                        error = "QUSER timed out after 10 seconds. Workstation may be offline, in sleep mode, or RPC/Firewall is blocking remote administration.";
+                    }
+                    else
+                    {
+                        string combined = output + "\r\n" + stderr;
+                        if (Regex.IsMatch(combined, "(?i)no user exists|no session exists|there are no users"))
                         {
-                            _selectedComputer = usedTarget;
+                            // 0 sessions
                         }
-
-                        if (!ok)
+                        else if (exitCode != 0 && string.IsNullOrWhiteSpace(output) && !string.IsNullOrWhiteSpace(stderr))
                         {
-                            _statusLabel.Text = string.Format("QUSER notice for {0}: {1}", cleanHost, finalError);
-                            ListViewItem errItem = new ListViewItem("(Sessions unavailable)");
-                            errItem.SubItems.Add("");
-                            errItem.SubItems.Add("Error");
-                            errItem.SubItems.Add("");
-                            errItem.SubItems.Add(finalError);
-                            errItem.SubItems.Add(cleanHost);
-                            errItem.ToolTipText = !string.IsNullOrEmpty(combinedTrace) ? combinedTrace : finalError;
-                            errItem.ForeColor = _isDarkMode ? Color.FromArgb(251, 191, 36) : Color.FromArgb(180, 83, 9);
-                            _lvSessions.Items.Add(errItem);
-                            return;
-                        }
-
-                        if (sessions.Count == 0)
-                        {
-                            string zeroSummary = !string.IsNullOrEmpty(zeroDiag) ? zeroDiag : "0 active or disconnected sessions reported";
-                            ListViewItem emptyItem = new ListViewItem("(No active sessions)");
-                            emptyItem.SubItems.Add("");
-                            emptyItem.SubItems.Add("None");
-                            emptyItem.SubItems.Add("");
-                            emptyItem.SubItems.Add(zeroSummary);
-                            emptyItem.SubItems.Add(usedTarget);
-                            emptyItem.ToolTipText = !string.IsNullOrEmpty(combinedTrace)
-                                ? combinedTrace
-                                : string.Format("Target {0} responded with 0 active/disconnected user sessions ({1}).", usedTarget, zeroSummary);
-                            emptyItem.ForeColor = _isDarkMode ? Color.FromArgb(148, 163, 184) : Color.DimGray;
-                            _lvSessions.Items.Add(emptyItem);
-                            _statusLabel.Text = string.Format("QUSER queried {0}: {1}.", usedTarget, zeroSummary);
-                            return;
-                        }
-
-                        foreach (var s in sessions)
-                        {
-                            ListViewItem item = new ListViewItem(s.UserName);
-                            item.SubItems.Add(s.SessionId);
-                            item.SubItems.Add(s.State);
-                            item.SubItems.Add(s.IdleTime);
-                            item.SubItems.Add(s.LogonTime);
-                            item.SubItems.Add(s.IsTargetUser ? "TARGET" : usedTarget);
-                            item.ToolTipText = string.Format("User: {0} | ID: {1} | State: {2} | Idle: {3} | Logon: {4} | Host: {5}",
-                                s.UserName, s.SessionId, s.State, s.IdleTime, s.LogonTime, usedTarget);
-                            item.Tag = s;
-
-                            if (s.IsTargetUser)
+                            error = stderr.Trim();
+                            if (usingCustomCreds && Regex.IsMatch(error, "(?i)access is denied|error 5|logon failure|rpc server"))
                             {
-                                item.BackColor = Color.FromArgb(254, 226, 226); // red-100 highlight target user
-                                item.ForeColor = Color.FromArgb(153, 27, 27);
-                                if (_listBoldFont != null) item.Font = _listBoldFont;
+                                error += " (Note: quser.exe uses the Windows process token; on a non-domain PC, launch with 'runas /netonly'.)";
                             }
+                        }
+                        else
+                        {
+                            string[] lines = output.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                            foreach (string line in lines)
+                            {
+                                string trimmed = line.Trim();
+                                if (trimmed.StartsWith("USERNAME", StringComparison.OrdinalIgnoreCase)) continue;
+                                if (trimmed.StartsWith(">")) trimmed = trimmed.Substring(1).Trim();
 
-                            _lvSessions.Items.Add(item);
+                                Match m = Regex.Match(trimmed, @"^\s*(?<user>\S+)\s+(?<sess>\S+)?\s+(?<id>\d+)\s+(?<state>\S+)\s+(?<idle>\S+)\s*(?<logon>.*)$");
+                                if (m.Success)
+                                {
+                                    string uName = m.Groups["user"].Value;
+                                    bool isTarget = !string.IsNullOrEmpty(targetAccount) && string.Equals(uName, targetAccount, StringComparison.OrdinalIgnoreCase);
+
+                                    sessions.Add(new QUserSessionItem
+                                    {
+                                        UserName = uName,
+                                        SessionName = m.Groups["sess"].Value,
+                                        SessionId = m.Groups["id"].Value,
+                                        State = m.Groups["state"].Value,
+                                        IdleTime = m.Groups["idle"].Value,
+                                        LogonTime = m.Groups["logon"].Value.Trim(),
+                                        IsTargetUser = isTarget
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+
+                SafeBeginInvoke((Action)(() =>
+                {
+                    if (seq != _quserQuerySeq) return;
+                    _progressBar.Visible = false;
+                    _lvSessions.Items.Clear();
+
+                    if (error != null)
+                    {
+                        _statusLabel.Text = string.Format("QUSER query notice for {0}: {1}", computerName, error);
+                        ListViewItem errItem = new ListViewItem("(Sessions unavailable)");
+                        errItem.SubItems.Add("");
+                        errItem.SubItems.Add("Offline");
+                        errItem.SubItems.Add("");
+                        errItem.SubItems.Add(error);
+                        errItem.SubItems.Add("");
+                        errItem.ForeColor = _isDarkMode ? Color.FromArgb(148, 163, 184) : Color.DimGray;
+                        _lvSessions.Items.Add(errItem);
+                        return;
+                    }
+
+                    foreach (var s in sessions)
+                    {
+                        ListViewItem item = new ListViewItem(s.UserName);
+                        item.SubItems.Add(s.SessionId);
+                        item.SubItems.Add(s.State);
+                        item.SubItems.Add(s.IdleTime);
+                        item.SubItems.Add(s.LogonTime);
+                        item.SubItems.Add(s.IsTargetUser ? "TARGET" : "");
+                        item.Tag = s;
+
+                        if (s.IsTargetUser)
+                        {
+                            item.BackColor = _isDarkMode ? Color.FromArgb(127, 29, 29) : Color.FromArgb(254, 226, 226);
+                            item.ForeColor = _isDarkMode ? Color.FromArgb(254, 226, 226) : Color.FromArgb(153, 27, 27);
+                            item.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
                         }
 
-                        _statusLabel.Text = string.Format("QUSER returned {0} session(s) on {1}.", sessions.Count, usedTarget);
-                    }));
-                }
-                catch { }
+                        _lvSessions.Items.Add(item);
+                    }
+
+                    _statusLabel.Text = string.Format("QUSER returned {0} session(s) on {1}.", sessions.Count, computerName);
+                }));
             });
         }
 
@@ -4516,7 +4052,8 @@ namespace DomainLockoutHelper
                 return;
             }
 
-            _btnLogoffUser.Enabled = true;
+            // Allow logging off ANY selected user session (e.g. shared workstation session, contractor, or stale disconnected session)
+            _btnLogoffUser.Enabled = IsValidSessionId(_selectedSession.SessionId) && IsValidHostTarget(_selectedComputer) && !IsIpAddress(_selectedComputer);
             _btnLogoffUser.Text = string.Format("LOG OFF '{0}'", _selectedSession.UserName.ToUpper());
             _statusLabel.Text = string.Format("Session {0} for user '{1}' on {2} selected (State: {3}). Click button below to log off this session.",
                 _selectedSession.SessionId, _selectedSession.UserName, _selectedComputer, _selectedSession.State);
@@ -4525,9 +4062,16 @@ namespace DomainLockoutHelper
         private void LogoffUserClick(object sender, EventArgs e)
         {
             if (_selectedSession == null || string.IsNullOrEmpty(_selectedComputer)) return;
-            if (!AppDomainHelper.IsValidSessionId(_selectedSession.SessionId) || !AppDomainHelper.IsValidRemoteTarget(_selectedComputer))
+
+            string sessionId = _selectedSession.SessionId;
+            string sessionUser = _selectedSession.UserName;
+            string sessionState = _selectedSession.State;
+            string computer = _selectedComputer;
+            bool usingCustomCreds = _useCustomCredentials;
+
+            if (!IsValidSessionId(sessionId) || !IsValidHostTarget(computer) || IsIpAddress(computer))
             {
-                MessageBox.Show("Invalid session ID or target computer name for remote logoff.", "Validation Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Invalid target computer or session ID.", "Logoff Skipped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -4539,63 +4083,74 @@ namespace DomainLockoutHelper
                 "State:       {3}\r\n\r\n" +
                 "This will immediately terminate the user's session on the remote computer.\r\n" +
                 "Are you sure you want to proceed?",
-                _selectedSession.UserName, _selectedComputer, _selectedSession.SessionId, _selectedSession.State);
+                sessionUser, computer, sessionId, sessionState);
 
             DialogResult confirm = MessageBox.Show(confirmMsg, "CONFIRM REMOTE LOGOFF", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (confirm != DialogResult.Yes) return;
 
-            try
+            _btnLogoffUser.Enabled = false;
+            _statusLabel.Text = string.Format("Logging off '{0}' (Session {1}) from {2}...", sessionUser, sessionId, computer);
+
+            ThreadPool.QueueUserWorkItem(state =>
             {
-                string logoffExe = ResolveSystemToolPath("logoff.exe");
-                string logoffArgs = string.Format("{0} /server:{1}", _selectedSession.SessionId.Trim(), _selectedComputer.Trim());
+                string logoffExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "logoff.exe");
+                string stdout = "";
+                string stderr = "";
+                int exitCode = -1;
+                bool timedOut = false;
+                string err = null;
 
-                int exitCode;
-                string stdout;
-                string stderr;
-                string startErr;
-                bool started = ExecuteProcessWithCapture(logoffExe, logoffArgs, 8000, out exitCode, out stdout, out stderr, out startErr);
-
-                if (started && exitCode == 0)
+                try
                 {
-                    MessageBox.Show(string.Format("User '{0}' (Session {1}) has been logged off from {2}.", _selectedSession.UserName, _selectedSession.SessionId, _selectedComputer), "Logoff Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    QueryQUserAsync(_selectedComputer);
+                    RunProcessWithTimeout(logoffExe, string.Format("{0} /server:{1}", sessionId, computer), 15000, out stdout, out stderr, out exitCode, out timedOut);
                 }
-                else
+                catch (Exception ex)
                 {
-                    string rawErr = !started
-                        ? (startErr ?? "Failed to execute logoff.exe.")
-                        : (!string.IsNullOrWhiteSpace(stderr)
-                            ? stderr
-                            : (!string.IsNullOrWhiteSpace(stdout) ? stdout : string.Format("logoff.exe returned exit code {0}.", exitCode)));
-                    rawErr = Regex.Replace(rawErr, @"\s+", " ").Trim();
+                    err = ex.Message;
+                }
 
-                    string extraGuidance = "";
-                    if (IsQUserAccessDenied(rawErr) || exitCode == 1 || exitCode == 5)
+                SafeBeginInvoke((Action)(() =>
+                {
+                    if (err != null)
                     {
-                        extraGuidance = "\r\n\r\nNote: Windows 10/11 workstations often block remote Terminal Services RPC (AllowRemoteRPC=0) or require administrative privileges on the target. Verify AllowRemoteRPC=1 / firewall rights or use 'REBOOT SELECTED COMPUTER' to clear locked sessions.";
+                        MessageBox.Show("Failed to log off session: " + err, "Logoff Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        _btnLogoffUser.Enabled = (_selectedSession != null);
+                        return;
                     }
-
-                    MessageBox.Show(
-                        string.Format("Unable to remotely log off Session {0} ({1}) on {2}.\r\n\r\nDetails: {3}{4}",
-                            _selectedSession.SessionId, _selectedSession.UserName, _selectedComputer, rawErr, extraGuidance),
-                        "Remote Logoff Notice",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Failed to log off session: " + ex.Message, "Logoff Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
+                    if (timedOut)
+                    {
+                        MessageBox.Show(string.Format("logoff.exe timed out after 15 seconds targeting {0}.", computer), "Logoff Timeout", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        _btnLogoffUser.Enabled = (_selectedSession != null);
+                        return;
+                    }
+                    if (exitCode == 0)
+                    {
+                        MessageBox.Show(string.Format("User '{0}' (Session {1}) has been logged off from {2}.", sessionUser, sessionId, computer), "Logoff Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        QueryQUserAsync(computer);
+                    }
+                    else
+                    {
+                        string detail = !string.IsNullOrWhiteSpace(stderr) ? ("\r\n\r\n" + stderr.Trim()) : "";
+                        if (usingCustomCreds)
+                            detail += "\r\n\r\nNote: logoff.exe uses the Windows process token. On a non-domain PC, launch with 'runas /netonly'.";
+                        MessageBox.Show(string.Format("logoff.exe returned exit code {0}.{1}", exitCode, detail), "Notice", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        _btnLogoffUser.Enabled = (_selectedSession != null);
+                    }
+                }));
+            });
         }
 
         // -------------------------------------------------------------
-        // UNLOCK ACCOUNT ACTION
+        // UNLOCK ACCOUNT ACTION (TARGETS PDC EMULATOR WHEN DISCOVERED)
         // -------------------------------------------------------------
         private void UnlockAccountClick(object sender, EventArgs e)
         {
             if (_selectedUser == null) return;
-            string sam = _selectedUser.SamAccountName;
+
+            // Capture target account before refreshing lists so a subsequent password reset targets the right user
+            UserRecord targetUser = _selectedUser;
+            string sam = targetUser.SamAccountName;
+            string unlockTarget = !string.IsNullOrEmpty(_pdcName) ? _pdcName : _domainName;
 
             DialogResult confirm = MessageBox.Show(
                 string.Format("Do you want to unlock the account '{0}' in Active Directory?\r\n\r\nThis clears the account lockout only. It does not change the password.", sam),
@@ -4607,10 +4162,11 @@ namespace DomainLockoutHelper
 
             try
             {
-                // Native LDAP unlock: set lockoutTime = 0
-                using (DirectorySearcher searcher = CreateDirectorySearcher(_domainName))
+                // Native LDAP unlock on PDC Emulator (or domain): set lockoutTime = 0
+                using (DirectoryEntry root = CreateLdapRootEntry(unlockTarget))
+                using (DirectorySearcher searcher = new DirectorySearcher(root))
                 {
-                    searcher.Filter = string.Format("(&(objectCategory=person)(objectClass=user)(samaccountname={0}))", AppDomainHelper.EscapeLdapFilterValue(sam));
+                    searcher.Filter = string.Format("(&(objectCategory=person)(objectClass=user)(samaccountname={0}))", EscapeLdapFilter(sam));
                     SearchResult res = searcher.FindOne();
                     if (res != null)
                     {
@@ -4620,11 +4176,14 @@ namespace DomainLockoutHelper
                             entry.CommitChanges();
                         }
 
-                        _selectedUser.IsCurrentlyLocked = false;
-                        _currentLockedUsers.Remove(_selectedUser);
-                        _historicalUsers.Insert(0, _selectedUser);
-                        PopulateAccountLists(sam);
+                        targetUser.IsCurrentlyLocked = false;
+                        _currentLockedUsers.Remove(targetUser);
+                        if (!_historicalUsers.Contains(targetUser))
+                        {
+                            _historicalUsers.Insert(0, targetUser);
+                        }
                         _countsLabel.Text = string.Format("Locked: {0}  |  Historical: {1}", _currentLockedUsers.Count, _historicalUsers.Count);
+                        PopulateAccountLists(targetUser);
 
                         DialogResult pwdChoice = MessageBox.Show(
                             string.Format("The account '{0}' has been unlocked successfully in Active Directory.\r\n\r\nWould you also like to reset this user's password now?", sam),
@@ -4634,7 +4193,7 @@ namespace DomainLockoutHelper
 
                         if (pwdChoice == DialogResult.Yes)
                         {
-                            ResetPasswordClick(null, null);
+                            ResetPasswordForAccount(sam);
                         }
                     }
                     else
@@ -4655,9 +4214,15 @@ namespace DomainLockoutHelper
         private void ResetPasswordClick(object sender, EventArgs e)
         {
             if (_selectedUser == null) return;
-            string sam = _selectedUser.SamAccountName;
+            ResetPasswordForAccount(_selectedUser.SamAccountName);
+        }
 
-            using (PasswordPromptForm dlg = new PasswordPromptForm(sam))
+        private void ResetPasswordForAccount(string sam)
+        {
+            if (string.IsNullOrEmpty(sam)) return;
+            string resetTarget = !string.IsNullOrEmpty(_pdcName) ? _pdcName : _domainName;
+
+            using (PasswordPromptForm dlg = new PasswordPromptForm(sam, _isDarkMode))
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
@@ -4668,35 +4233,57 @@ namespace DomainLockoutHelper
                         return;
                     }
 
+                    bool passwordWriteStarted = false;
+                    bool passwordChanged = false;
+                    bool prevEnabled = _btnResetPassword != null && _btnResetPassword.Enabled;
                     try
                     {
-                        using (PrincipalContext ctx = CreatePrincipalContext(_domainName))
+                        if (_btnResetPassword != null) _btnResetPassword.Enabled = false;
+                        using (PrincipalContext ctx = CreatePrincipalContext(resetTarget))
+                        using (UserPrincipal user = UserPrincipal.FindByIdentity(ctx, IdentityType.SamAccountName, sam))
                         {
-                            using (UserPrincipal user = UserPrincipal.FindByIdentity(ctx, sam))
+                            if (user != null)
                             {
-                                if (user != null)
+                                passwordWriteStarted = true;
+                                user.SetPassword(newPassword);
+                                passwordChanged = true;
+                                if (dlg.MustChangePasswordAtNextLogon)
                                 {
-                                    user.SetPassword(newPassword);
-                                    if (dlg.MustChangePasswordAtNextLogon)
-                                    {
-                                        user.ExpirePasswordNow();
-                                    }
-                                    user.Save();
-                                    MessageBox.Show(string.Format("The password for '{0}' was reset successfully in Active Directory.{1}",
-                                        sam,
-                                        dlg.MustChangePasswordAtNextLogon ? "\r\n(User must change password at next logon)." : ""),
-                                        "Password Reset Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                    user.ExpirePasswordNow();
                                 }
-                                else
-                                {
-                                    MessageBox.Show("User principal not found: " + sam, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                                }
+                                user.Save();
+                                MessageBox.Show(string.Format("The password for '{0}' was reset successfully in Active Directory.{1}",
+                                    sam,
+                                    dlg.MustChangePasswordAtNextLogon ? "\r\n(User must change password at next logon)." : ""),
+                                    "Password Reset Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            }
+                            else
+                            {
+                                MessageBox.Show("User principal not found: " + sam, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                             }
                         }
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Failed to reset password: " + ex.Message, "Password Reset Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        if (passwordWriteStarted)
+                        {
+                            string detail = passwordChanged
+                                ? "The password changed, but AD could not complete the remaining account update. Do not retry the reset until you verify the account."
+                                : "The password reset outcome is unknown. Check the account in Active Directory before retrying.";
+                            MessageBox.Show(detail + "\r\n\r\n" + ex.Message,
+                                "Password Reset Notice", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                        else
+                        {
+                            MessageBox.Show("Failed to reset password: " + ex.Message, "Password Reset Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                    }
+                    finally
+                    {
+                        if (_btnResetPassword != null && !_btnResetPassword.IsDisposed)
+                        {
+                            _btnResetPassword.Enabled = prevEnabled && _selectedUser != null;
+                        }
                     }
                 }
             }
@@ -4709,25 +4296,21 @@ namespace DomainLockoutHelper
         {
             if (string.IsNullOrEmpty(_selectedComputer)) return;
 
-            bool isIp = Regex.IsMatch(_selectedComputer, @"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$") || _selectedComputer.StartsWith("IP: ", StringComparison.OrdinalIgnoreCase);
-            if (isIp)
+            string computer = _selectedComputer;
+            bool usingCustomCreds = _useCustomCredentials;
+            bool isIp = IsIpAddress(computer) || computer.StartsWith("IP: ", StringComparison.OrdinalIgnoreCase);
+            if (isIp || !IsValidHostTarget(computer))
             {
-                MessageBox.Show("Remote reboot cannot be executed against IP address infrastructure targets. Select a managed Windows workstation or server.", "Reboot Skipped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
-            string cleanHost = _selectedComputer.Trim();
-            if (!AppDomainHelper.IsValidRemoteTarget(cleanHost))
-            {
-                MessageBox.Show("Invalid target computer name for remote reboot.", "Validation Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Remote reboot cannot be executed against IP address infrastructure targets or invalid hostnames. Select a managed Windows workstation or server.", "Reboot Skipped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             int activeCount = 0;
-            foreach (ListViewItem lvi in _lvSessions.Items)
+            foreach (ListViewItem li in _lvSessions.Items)
             {
-                if (lvi.Tag is QUserSessionItem) activeCount++;
+                if (li.Tag is QUserSessionItem) activeCount++;
             }
+
             string warning = string.Format(
                 "REMOTE COMPUTER RESTART\r\n\r\n" +
                 "You are about to restart: {0}\r\n\r\n" +
@@ -4735,53 +4318,63 @@ namespace DomainLockoutHelper
                 "QUSER detected {1} session(s) currently on this PC.\r\n" +
                 "Rebooting will terminate work for ALL currently logged-in users.\r\n\r\n" +
                 "Are you absolutely sure you want to restart {0}?",
-                cleanHost, activeCount);
+                computer, activeCount);
 
             DialogResult confirm = MessageBox.Show(warning, "CONFIRM REMOTE COMPUTER REBOOT", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (confirm != DialogResult.Yes) return;
 
-            try
+            _btnRebootComputer.Enabled = false;
+            _statusLabel.Text = string.Format("Sending reboot command to {0}...", computer);
+
+            ThreadPool.QueueUserWorkItem(state =>
             {
-                string shutdownExe = ResolveSystemToolPath("shutdown.exe");
-                string shutdownArgs = string.Format("/r /m \\\\{0} /t 10 /d p:4:1 /c \"Remote restart initiated by Account Lockout Helper.\"", cleanHost);
+                string shutdownExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
+                string args = string.Format("/r /m \\\\{0} /t 10 /d p:4:1 /c \"Remote restart initiated by Account Lockout Helper.\"", computer);
+                string stdout = "";
+                string stderr = "";
+                int exitCode = -1;
+                bool timedOut = false;
+                string err = null;
 
-                int exitCode;
-                string stdout;
-                string stderr;
-                string startErr;
-                bool started = ExecuteProcessWithCapture(shutdownExe, shutdownArgs, 8000, out exitCode, out stdout, out stderr, out startErr);
-
-                if (started && exitCode == 0)
+                try
                 {
-                    MessageBox.Show(string.Format("Reboot command sent to {0} (10-second countdown initiated).", cleanHost), "Reboot Dispatched", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    _lvSessions.Items.Clear();
+                    RunProcessWithTimeout(shutdownExe, args, 15000, out stdout, out stderr, out exitCode, out timedOut);
                 }
-                else
+                catch (Exception ex)
                 {
-                    string rawErr = !started
-                        ? (startErr ?? "Failed to execute shutdown.exe.")
-                        : (!string.IsNullOrWhiteSpace(stderr)
-                            ? stderr
-                            : (!string.IsNullOrWhiteSpace(stdout) ? stdout : string.Format("shutdown.exe returned exit code {0}.", exitCode)));
-                    rawErr = Regex.Replace(rawErr, @"\s+", " ").Trim();
+                    err = ex.Message;
+                }
 
-                    string extraGuidance = "";
-                    if (IsQUserAccessDenied(rawErr) || exitCode == 5 || exitCode == 1)
+                SafeBeginInvoke((Action)(() =>
+                {
+                    _btnRebootComputer.Enabled = !string.IsNullOrEmpty(_selectedComputer) && IsValidHostTarget(_selectedComputer) && !IsIpAddress(_selectedComputer);
+                    if (err != null)
                     {
-                        extraGuidance = "\r\n\r\nNote: Verify your signed-in domain account has administrative permissions and Remote Shutdown / firewall rights on " + cleanHost + ".";
+                        MessageBox.Show("Failed to dispatch reboot command: " + err, "Reboot Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
                     }
-
-                    MessageBox.Show(
-                        string.Format("Unable to remotely reboot {0}.\r\n\r\nDetails: {1}{2}", cleanHost, rawErr, extraGuidance),
-                        "Remote Reboot Notice",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Failed to dispatch reboot command: " + ex.Message, "Reboot Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
+                    if (timedOut)
+                    {
+                        MessageBox.Show(string.Format("shutdown.exe timed out after 15 seconds targeting {0}.", computer), "Reboot Timeout", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    if (exitCode == 0)
+                    {
+                        MessageBox.Show(string.Format("Reboot command sent to {0} (10-second countdown initiated).", computer), "Reboot Dispatched", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        _lvSessions.Items.Clear();
+                        _selectedSession = null;
+                        _btnLogoffUser.Enabled = false;
+                        _btnLogoffUser.Text = "LOG OFF USER SESSION";
+                    }
+                    else
+                    {
+                        string detail = !string.IsNullOrWhiteSpace(stderr) ? ("\r\n\r\n" + stderr.Trim()) : "";
+                        if (usingCustomCreds)
+                            detail += "\r\n\r\nNote: shutdown.exe uses the Windows process token. On a non-domain PC, launch with 'runas /netonly'.";
+                        MessageBox.Show(string.Format("Shutdown command returned exit code {0}.{1}", exitCode, detail), "Notice", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }));
+            });
         }
 
         // -------------------------------------------------------------
@@ -4892,12 +4485,29 @@ namespace DomainLockoutHelper
                 return "0x18 (Bad Password / Pre-Auth Failed)";
             if (s.Equals("0x12", StringComparison.OrdinalIgnoreCase) || s.Equals("18", StringComparison.OrdinalIgnoreCase))
                 return "0x12 (Account Locked)";
+            if (s.Equals("0x0", StringComparison.OrdinalIgnoreCase) || s.Equals("0", StringComparison.OrdinalIgnoreCase))
+                return "0x0 (Validation Success)";
             if (s.Equals("0x17", StringComparison.OrdinalIgnoreCase) || s.Equals("23", StringComparison.OrdinalIgnoreCase))
                 return "0x17 (Password Expired)";
             return s;
         }
 
-        // Removed obsolete GetNamedEventData(EventRecord, string) helper; XML extracted once per event record via GetNamedEventDataFromXml.
+        private string GetNamedEventData(EventRecord record, string dataName)
+        {
+            if (record == null || string.IsNullOrEmpty(dataName)) return null;
+            try
+            {
+                string xml = record.ToXml();
+                if (!string.IsNullOrEmpty(xml))
+                {
+                    string pattern = string.Format(@"<Data\s+[^>]*\bName\s*=\s*['""]{0}['""][^>]*>([^<]*)</Data>", Regex.Escape(dataName));
+                    Match m = Regex.Match(xml, pattern, RegexOptions.IgnoreCase);
+                    if (m.Success) return DecodeXmlEntities(m.Groups[1].Value).Trim();
+                }
+            }
+            catch { }
+            return null;
+        }
     }
 
     // -------------------------------------------------------------
@@ -4911,7 +4521,11 @@ namespace DomainLockoutHelper
         public string Password { get { return _txtPassword.Text; } }
         public bool MustChangePasswordAtNextLogon { get { return _chkMustChange.Checked; } }
 
-        public PasswordPromptForm(string accountName)
+        public PasswordPromptForm(string accountName) : this(accountName, false)
+        {
+        }
+
+        public PasswordPromptForm(string accountName, bool darkMode)
         {
             this.Text = "Set New Password - " + accountName;
             this.Size = new Size(460, 235);
@@ -4921,22 +4535,34 @@ namespace DomainLockoutHelper
             this.MinimizeBox = false;
             this.Font = new Font("Segoe UI", 9F);
 
+            Color bg = darkMode ? Color.FromArgb(15, 23, 42) : SystemColors.Control;
+            Color fg = darkMode ? Color.FromArgb(241, 245, 249) : SystemColors.ControlText;
+            Color inputBg = darkMode ? Color.FromArgb(30, 41, 59) : Color.White;
+            Color btnBg = darkMode ? Color.FromArgb(51, 65, 85) : SystemColors.Control;
+
+            this.BackColor = bg;
+            this.ForeColor = fg;
+
             Label lbl = new Label();
             lbl.Text = string.Format("Enter the new password to set for '{0}':", accountName);
             lbl.Location = new Point(16, 16);
             lbl.AutoSize = true;
+            lbl.ForeColor = fg;
             this.Controls.Add(lbl);
 
             _txtPassword = new TextBox();
             _txtPassword.Location = new Point(18, 44);
             _txtPassword.Size = new Size(408, 24);
             _txtPassword.UseSystemPasswordChar = true;
+            _txtPassword.BackColor = inputBg;
+            _txtPassword.ForeColor = fg;
             this.Controls.Add(_txtPassword);
 
             _chkShow = new CheckBox();
             _chkShow.Text = "Show password characters";
             _chkShow.Location = new Point(18, 76);
             _chkShow.AutoSize = true;
+            _chkShow.ForeColor = fg;
             _chkShow.CheckedChanged += (s, e) => _txtPassword.UseSystemPasswordChar = !_chkShow.Checked;
             this.Controls.Add(_chkShow);
 
@@ -4945,6 +4571,7 @@ namespace DomainLockoutHelper
             _chkMustChange.Location = new Point(18, 104);
             _chkMustChange.AutoSize = true;
             _chkMustChange.Checked = true;
+            _chkMustChange.ForeColor = fg;
             this.Controls.Add(_chkMustChange);
 
             Button btnOk = new Button();
@@ -4952,6 +4579,8 @@ namespace DomainLockoutHelper
             btnOk.DialogResult = DialogResult.OK;
             btnOk.Location = new Point(255, 145);
             btnOk.Size = new Size(80, 32);
+            btnOk.BackColor = btnBg;
+            btnOk.ForeColor = fg;
             this.Controls.Add(btnOk);
 
             Button btnCancel = new Button();
@@ -4959,10 +4588,192 @@ namespace DomainLockoutHelper
             btnCancel.DialogResult = DialogResult.Cancel;
             btnCancel.Location = new Point(345, 145);
             btnCancel.Size = new Size(80, 32);
+            btnCancel.BackColor = btnBg;
+            btnCancel.ForeColor = fg;
             this.Controls.Add(btnCancel);
 
             this.AcceptButton = btnOk;
             this.CancelButton = btnCancel;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _txtPassword != null)
+            {
+                _txtPassword.Text = "";
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    // -------------------------------------------------------------
+    // DOMAIN & CREDENTIAL AUTHENTICATION DIALOG (NON-DOMAIN JOINED PCS)
+    // -------------------------------------------------------------
+    public class DomainCredentialsDialog : Form
+    {
+        private TextBox _txtDomain;
+        private TextBox _txtUsername;
+        private TextBox _txtPassword;
+        private CheckBox _chkShowPassword;
+        private CheckBox _chkUseIntegrated;
+        private Button _btnConnect;
+        private Button _btnCancel;
+
+        public string DomainName { get { return _txtDomain.Text; } }
+        public string Username { get { return _txtUsername.Text; } }
+        public string Password { get { return _txtPassword.Text; } }
+        public bool UseIntegratedAuth { get { return _chkUseIntegrated.Checked; } }
+
+        public DomainCredentialsDialog(string initialDomain, string initialUsername, bool darkMode)
+        {
+            this.Text = "Switch Domain & Authentication Credentials";
+            this.Size = new Size(520, 365);
+            this.FormBorderStyle = FormBorderStyle.FixedDialog;
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.MaximizeBox = false;
+            this.MinimizeBox = false;
+            this.Font = new Font("Segoe UI", 9F);
+
+            Color bg = darkMode ? Color.FromArgb(15, 23, 42) : Color.FromArgb(243, 246, 250);
+            Color surface = darkMode ? Color.FromArgb(30, 41, 59) : Color.White;
+            Color textPrimary = darkMode ? Color.FromArgb(241, 245, 249) : Color.FromArgb(15, 23, 42);
+            Color textSecondary = darkMode ? Color.FromArgb(148, 163, 184) : Color.FromArgb(100, 116, 139);
+            Color inputBg = darkMode ? Color.FromArgb(15, 23, 42) : Color.White;
+            Color btnBg = darkMode ? Color.FromArgb(51, 65, 85) : Color.FromArgb(241, 245, 249);
+            Color btnBorder = darkMode ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
+
+            this.BackColor = bg;
+            this.ForeColor = textPrimary;
+
+            Panel contentPanel = new Panel();
+            contentPanel.Location = new Point(14, 14);
+            contentPanel.Size = new Size(476, 245);
+            contentPanel.BackColor = surface;
+            contentPanel.BorderStyle = BorderStyle.FixedSingle;
+
+            Label lblHeader = new Label();
+            lblHeader.Text = "Target Active Directory Domain & Authentication";
+            lblHeader.Font = new Font("Segoe UI Semibold", 10F);
+            lblHeader.ForeColor = textPrimary;
+            lblHeader.Location = new Point(14, 12);
+            lblHeader.AutoSize = true;
+            contentPanel.Controls.Add(lblHeader);
+
+            Label lblNote = new Label();
+            lblNote.Text = "Specify a target domain or Domain Controller. Passwords are held\r\nin volatile memory only and are never saved to disk or registry.";
+            lblNote.Font = new Font("Segoe UI", 8.5F);
+            lblNote.ForeColor = textSecondary;
+            lblNote.Location = new Point(15, 34);
+            lblNote.AutoSize = true;
+            contentPanel.Controls.Add(lblNote);
+
+            Label lblDom = new Label();
+            lblDom.Text = "Domain or DC (e.g. contoso.com or dc01.corp):";
+            lblDom.Location = new Point(15, 74);
+            lblDom.AutoSize = true;
+            lblDom.ForeColor = textPrimary;
+            contentPanel.Controls.Add(lblDom);
+
+            _txtDomain = new TextBox();
+            _txtDomain.Location = new Point(18, 95);
+            _txtDomain.Size = new Size(438, 23);
+            _txtDomain.Text = initialDomain ?? "";
+            _txtDomain.BackColor = inputBg;
+            _txtDomain.ForeColor = textPrimary;
+            contentPanel.Controls.Add(_txtDomain);
+
+            Label lblUser = new Label();
+            lblUser.Text = "Username (e.g. admin_user or contoso\\admin_user):";
+            lblUser.Location = new Point(15, 126);
+            lblUser.AutoSize = true;
+            lblUser.ForeColor = textPrimary;
+            contentPanel.Controls.Add(lblUser);
+
+            _txtUsername = new TextBox();
+            _txtUsername.Location = new Point(18, 147);
+            _txtUsername.Size = new Size(210, 23);
+            _txtUsername.Text = initialUsername ?? "";
+            _txtUsername.BackColor = inputBg;
+            _txtUsername.ForeColor = textPrimary;
+            contentPanel.Controls.Add(_txtUsername);
+
+            Label lblPass = new Label();
+            lblPass.Text = "Password:";
+            lblPass.Location = new Point(243, 126);
+            lblPass.AutoSize = true;
+            lblPass.ForeColor = textPrimary;
+            contentPanel.Controls.Add(lblPass);
+
+            _txtPassword = new TextBox();
+            _txtPassword.Location = new Point(246, 147);
+            _txtPassword.Size = new Size(210, 23);
+            _txtPassword.UseSystemPasswordChar = true;
+            _txtPassword.BackColor = inputBg;
+            _txtPassword.ForeColor = textPrimary;
+            contentPanel.Controls.Add(_txtPassword);
+
+            _chkShowPassword = new CheckBox();
+            _chkShowPassword.Text = "Show password";
+            _chkShowPassword.Location = new Point(246, 175);
+            _chkShowPassword.AutoSize = true;
+            _chkShowPassword.ForeColor = textSecondary;
+            _chkShowPassword.CheckedChanged += (s, e) => _txtPassword.UseSystemPasswordChar = !_chkShowPassword.Checked;
+            contentPanel.Controls.Add(_chkShowPassword);
+
+            _chkUseIntegrated = new CheckBox();
+            _chkUseIntegrated.Text = "Use local computer's joined domain & integrated credentials";
+            _chkUseIntegrated.Location = new Point(18, 208);
+            _chkUseIntegrated.AutoSize = true;
+            _chkUseIntegrated.ForeColor = textPrimary;
+            _chkUseIntegrated.CheckedChanged += (s, e) =>
+            {
+                bool custom = !_chkUseIntegrated.Checked;
+                _txtDomain.Enabled = custom;
+                _txtUsername.Enabled = custom;
+                _txtPassword.Enabled = custom;
+                _chkShowPassword.Enabled = custom;
+            };
+            contentPanel.Controls.Add(_chkUseIntegrated);
+
+            this.Controls.Add(contentPanel);
+
+            _btnConnect = new Button();
+            _btnConnect.Text = "Connect & Scan";
+            _btnConnect.DialogResult = DialogResult.OK;
+            _btnConnect.Location = new Point(248, 275);
+            _btnConnect.Size = new Size(125, 34);
+            _btnConnect.BackColor = Color.FromArgb(37, 99, 235);
+            _btnConnect.ForeColor = Color.White;
+            _btnConnect.FlatStyle = FlatStyle.Flat;
+            _btnConnect.FlatAppearance.BorderSize = 0;
+            _btnConnect.Font = new Font("Segoe UI Semibold", 9F);
+            _btnConnect.Cursor = Cursors.Hand;
+            this.Controls.Add(_btnConnect);
+
+            _btnCancel = new Button();
+            _btnCancel.Text = "Cancel";
+            _btnCancel.DialogResult = DialogResult.Cancel;
+            _btnCancel.Location = new Point(380, 275);
+            _btnCancel.Size = new Size(110, 34);
+            _btnCancel.BackColor = btnBg;
+            _btnCancel.ForeColor = textPrimary;
+            _btnCancel.FlatStyle = FlatStyle.Flat;
+            _btnCancel.FlatAppearance.BorderColor = btnBorder;
+            _btnCancel.Font = new Font("Segoe UI Semibold", 9F);
+            _btnCancel.Cursor = Cursors.Hand;
+            this.Controls.Add(_btnCancel);
+
+            this.AcceptButton = _btnConnect;
+            this.CancelButton = _btnCancel;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _txtPassword != null)
+            {
+                _txtPassword.Text = "";
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -5066,7 +4877,159 @@ namespace DomainLockoutHelper
     }
 
     // -------------------------------------------------------------
-    // GITHUB APPLICATION UPDATER & SELF-REPLACEMENT DIALOG
+    // MINIMAL ZERO-DEPENDENCY JSON PARSER (C# 5, RFC 8259 SUBSET)
+    // -------------------------------------------------------------
+    internal class SimpleJsonParser
+    {
+        private readonly string _json;
+        private int _pos;
+
+        private SimpleJsonParser(string json)
+        {
+            _json = json ?? "";
+            _pos = 0;
+        }
+
+        public static object Parse(string json)
+        {
+            SimpleJsonParser p = new SimpleJsonParser(json);
+            p.SkipWhitespace();
+            return p.ParseValue();
+        }
+
+        private void SkipWhitespace()
+        {
+            while (_pos < _json.Length)
+            {
+                char c = _json[_pos];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') _pos++;
+                else break;
+            }
+        }
+
+        private object ParseValue()
+        {
+            SkipWhitespace();
+            if (_pos >= _json.Length) return null;
+            char c = _json[_pos];
+            if (c == '{') return ParseObject();
+            if (c == '[') return ParseArray();
+            if (c == '"') return ParseString();
+            if (c == 't' && _json.Length - _pos >= 4 && _json.Substring(_pos, 4) == "true") { _pos += 4; return true; }
+            if (c == 'f' && _json.Length - _pos >= 5 && _json.Substring(_pos, 5) == "false") { _pos += 5; return false; }
+            if (c == 'n' && _json.Length - _pos >= 4 && _json.Substring(_pos, 4) == "null") { _pos += 4; return null; }
+            return ParseNumber();
+        }
+
+        private Dictionary<string, object> ParseObject()
+        {
+            Dictionary<string, object> dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            _pos++; // '{'
+            SkipWhitespace();
+            if (_pos < _json.Length && _json[_pos] == '}') { _pos++; return dict; }
+
+            while (_pos < _json.Length)
+            {
+                SkipWhitespace();
+                if (_pos >= _json.Length || _json[_pos] != '"') break;
+                string key = ParseString();
+                SkipWhitespace();
+                if (_pos < _json.Length && _json[_pos] == ':') _pos++;
+                object val = ParseValue();
+                dict[key] = val;
+                SkipWhitespace();
+                if (_pos < _json.Length && _json[_pos] == ',') { _pos++; continue; }
+                if (_pos < _json.Length && _json[_pos] == '}') { _pos++; break; }
+                break;
+            }
+            return dict;
+        }
+
+        private List<object> ParseArray()
+        {
+            List<object> list = new List<object>();
+            _pos++; // '['
+            SkipWhitespace();
+            if (_pos < _json.Length && _json[_pos] == ']') { _pos++; return list; }
+
+            while (_pos < _json.Length)
+            {
+                list.Add(ParseValue());
+                SkipWhitespace();
+                if (_pos < _json.Length && _json[_pos] == ',') { _pos++; continue; }
+                if (_pos < _json.Length && _json[_pos] == ']') { _pos++; break; }
+                break;
+            }
+            return list;
+        }
+
+        private string ParseString()
+        {
+            StringBuilder sb = new StringBuilder();
+            _pos++; // opening '"'
+            while (_pos < _json.Length)
+            {
+                char c = _json[_pos++];
+                if (c == '"') break;
+                if (c == '\\' && _pos < _json.Length)
+                {
+                    char esc = _json[_pos++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (_pos + 4 <= _json.Length)
+                            {
+                                string hex = _json.Substring(_pos, 4);
+                                int code;
+                                if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out code))
+                                {
+                                    sb.Append((char)code);
+                                    _pos += 4;
+                                }
+                            }
+                            break;
+                        default:
+                            sb.Append(esc);
+                            break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private object ParseNumber()
+        {
+            int start = _pos;
+            while (_pos < _json.Length)
+            {
+                char c = _json[_pos];
+                if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E')
+                    _pos++;
+                else
+                    break;
+            }
+            string raw = _json.Substring(start, _pos - start);
+            double d;
+            if (double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d))
+                return d;
+            return raw;
+        }
+    }
+
+    // -------------------------------------------------------------
+    // GITHUB APPLICATION UPDATER (VERIFIED RELEASE CHECK & RENAME SWAP)
     // -------------------------------------------------------------
     public class UpdateDialog : Form
     {
@@ -5080,23 +5043,21 @@ namespace DomainLockoutHelper
         private string _currentVersion;
         private string _remoteVersion = null;
         private string _downloadUrl = null;
+        private string _expectedSha256 = null;
+        private string _checksumFileUrl = null;
+        private string _releaseAssetName = null;
+        private string _releasePageUrl = null;
         private string _latestChangelog = null;
+        private bool _canAutoInstall = false;
         private bool _isDownloading = false;
         private bool _darkMode;
-        private Action<GitHubReleaseCheckResult> _onCheckCompleted;
 
         public string Repository { get { return _txtRepo.Text.Trim(); } }
 
         public UpdateDialog(string currentVersion, string initialRepo, bool darkMode)
-            : this(currentVersion, initialRepo, darkMode, null)
-        {
-        }
-
-        public UpdateDialog(string currentVersion, string initialRepo, bool darkMode, Action<GitHubReleaseCheckResult> onCheckCompleted)
         {
             _currentVersion = currentVersion;
             _darkMode = darkMode;
-            _onCheckCompleted = onCheckCompleted;
 
             this.Text = "Account Lockout Helper - Check for Updates";
             this.Size = new Size(620, 480);
@@ -5132,7 +5093,7 @@ namespace DomainLockoutHelper
             topPanel.Controls.Add(lblTitle);
 
             Label lblSub = new Label();
-            lblSub.Text = "Checks GitHub for newer releases. When an update is confirmed, it downloads\r\nthe new executable, hot-swaps the current binary, and restarts automatically.";
+            lblSub.Text = "Checks GitHub Releases over TLS 1.2/1.3. Installs only SHA-256 verified\r\nrelease binaries via atomic rename swap, or opens the release page.";
             lblSub.Font = new Font("Segoe UI", 8.5F);
             lblSub.ForeColor = textSecondary;
             lblSub.Location = new Point(15, 33);
@@ -5148,7 +5109,7 @@ namespace DomainLockoutHelper
             topPanel.Controls.Add(lblRepo);
 
             _txtRepo = new TextBox();
-            _txtRepo.Text = string.IsNullOrEmpty(initialRepo) ? "mkstewart88/AD-AccountLockoutHelper" : initialRepo;
+            _txtRepo.Text = MainForm.IsValidGitHubRepo(initialRepo) ? initialRepo.Trim() : "mkstewart88/AD-AccountLockoutHelper";
             _txtRepo.Location = new Point(205, 73);
             _txtRepo.Size = new Size(235, 23);
             _txtRepo.BackColor = inputBg;
@@ -5212,12 +5173,12 @@ namespace DomainLockoutHelper
             _btnUpdate.Font = new Font("Segoe UI Semibold", 9F);
             _btnUpdate.Cursor = Cursors.Hand;
             _btnUpdate.Enabled = false;
-            _btnUpdate.Click += (s, e) => StartDownloadAndSelfUpdate();
+            _btnUpdate.Click += (s, e) => OnUpdateButtonClick();
             this.Controls.Add(_btnUpdate);
 
             _btnClose = new Button();
             _btnClose.Text = "Close";
-            _btnClose.DialogResult = DialogResult.OK;
+            _btnClose.DialogResult = DialogResult.Cancel;
             _btnClose.Location = new Point(480, 390);
             _btnClose.Size = new Size(108, 34);
             _btnClose.BackColor = btnBg;
@@ -5228,17 +5189,25 @@ namespace DomainLockoutHelper
             _btnClose.Cursor = Cursors.Hand;
             this.Controls.Add(_btnClose);
 
-            this.AcceptButton = _btnUpdate;
             this.CancelButton = _btnClose;
 
             this.Shown += (s, e) => RunUpdateCheckAsync();
         }
 
+        private void SafeBeginInvoke(Action action)
+        {
+            if (action == null || this.IsDisposed || !this.IsHandleCreated) return;
+            try { this.BeginInvoke(action); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
         private void AppendLog(string message, Color? color = null)
         {
+            if (this.IsDisposed || !this.IsHandleCreated) return;
             if (this.InvokeRequired)
             {
-                this.BeginInvoke((Action)(() => AppendLog(message, color)));
+                SafeBeginInvoke((Action)(() => AppendLog(message, color)));
                 return;
             }
 
@@ -5249,6 +5218,79 @@ namespace DomainLockoutHelper
             _rtbLog.ScrollToCaret();
         }
 
+        private static void ConfigureTls()
+        {
+            try
+            {
+                // TLS 1.2 (3072) | TLS 1.3 (12288) - no legacy TLS 1.0/1.1
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288);
+            }
+            catch
+            {
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+            }
+        }
+
+        private static string GetDictString(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return null;
+            return dict[key] as string;
+        }
+
+        private static string ComputeFileSha256(string filePath)
+        {
+            using (FileStream fs = File.OpenRead(filePath))
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder(64);
+                for (int i = 0; i < hash.Length; i++)
+                {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                return sb.ToString();
+            }
+        }
+
+        private static string ExtractSha256Hex(string text, string assetName)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            string[] lines = text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string line in lines)
+            {
+                string trimmed = line.Trim();
+                if (!string.IsNullOrEmpty(assetName) && trimmed.IndexOf(assetName, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match m = Regex.Match(trimmed, @"\b([A-Fa-f0-9]{64})\b");
+                    if (m.Success) return m.Groups[1].Value.ToLowerInvariant();
+                }
+            }
+            if (lines.Length == 1)
+            {
+                Match single = Regex.Match(lines[0].Trim(), @"^(?:sha256:)?([A-Fa-f0-9]{64})\b", RegexOptions.IgnoreCase);
+                if (single.Success) return single.Groups[1].Value.ToLowerInvariant();
+            }
+            return null;
+        }
+
+        private static bool HasPeHeader(string filePath)
+        {
+            try
+            {
+                using (FileStream fs = File.OpenRead(filePath))
+                {
+                    if (fs.Length < 10240) return false;
+                    int b0 = fs.ReadByte();
+                    int b1 = fs.ReadByte();
+                    return b0 == 0x4D && b1 == 0x5A; // 'M', 'Z'
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void ShowChangelogPopup()
         {
             try
@@ -5257,13 +5299,7 @@ namespace DomainLockoutHelper
                 string notes = _latestChangelog;
                 if (string.IsNullOrEmpty(notes))
                 {
-                    notes = string.Format(
-                        "Account Lockout Helper - Domain-Joined Zero-EDR Edition v{0}\r\n\r\n" +
-                        "- Native Integrated Windows Authentication only (zero credential vaults, zero DPAPI, zero P/Invoke)\r\n" +
-                        "- Fast 7-day default lookback window with instant account filter & bounded multi-DC forensics\r\n" +
-                        "- Native QUSER, QWINSTA, and LSM EventLog session detection with remote logoff & reboot\r\n" +
-                        "- Live GitHub version badge, Octocat link & in-app self-update engine\r\n",
-                        ver);
+                    notes = string.Format("No release notes were published for version {0}.", ver);
                 }
 
                 using (ChangelogDialog dlg = new ChangelogDialog(ver, notes, _darkMode))
@@ -5274,15 +5310,43 @@ namespace DomainLockoutHelper
             catch { }
         }
 
+        private void OnUpdateButtonClick()
+        {
+            if (_canAutoInstall && !string.IsNullOrEmpty(_downloadUrl) && (!string.IsNullOrEmpty(_expectedSha256) || !string.IsNullOrEmpty(_checksumFileUrl)))
+            {
+                StartVerifiedBinaryUpdate();
+            }
+            else
+            {
+                OpenReleasePageInBrowser();
+            }
+        }
+
+        private void OpenReleasePageInBrowser()
+        {
+            string repo = _txtRepo.Text.Trim();
+            if (!MainForm.IsValidGitHubRepo(repo)) repo = "mkstewart88/AD-AccountLockoutHelper";
+            string defaultUrl = string.Format("https://github.com/{0}/releases", repo);
+            string targetUrl = defaultUrl;
+            string expectedPrefix = string.Format("https://github.com/{0}/", repo);
+            if (!string.IsNullOrEmpty(_releasePageUrl) && _releasePageUrl.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                targetUrl = _releasePageUrl;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo(targetUrl) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[ERROR] Could not open browser: " + ex.Message, Color.FromArgb(220, 38, 38));
+            }
+        }
+
         private void RunUpdateCheckAsync()
         {
             if (_isDownloading) return;
-
-            _btnCheck.Enabled = false;
-            _btnUpdate.Enabled = false;
-            _progressBar.Style = ProgressBarStyle.Marquee;
-            _rtbLog.Clear();
-            AppendLog("[CHECK] Initializing GitHub connection with TLS 1.2 / TLS 1.3...");
 
             string repo = _txtRepo.Text.Trim();
             if (string.IsNullOrEmpty(repo))
@@ -5291,75 +5355,257 @@ namespace DomainLockoutHelper
                 _txtRepo.Text = repo;
             }
 
+            if (!MainForm.IsValidGitHubRepo(repo))
+            {
+                _rtbLog.Clear();
+                AppendLog("[ERROR] Repository must be in 'owner/repo' format (letters, numbers, '.', '_', '-').", Color.FromArgb(220, 38, 38));
+                return;
+            }
+
+            _btnCheck.Enabled = false;
+            _btnUpdate.Enabled = false;
+            _canAutoInstall = false;
+            _progressBar.Style = ProgressBarStyle.Marquee;
+            _rtbLog.Clear();
+            AppendLog("[CHECK] Contacting GitHub over TLS 1.2+...");
+
             ThreadPool.QueueUserWorkItem(state =>
             {
-                GitHubReleaseCheckResult checkRes = AppDomainHelper.QueryGitHubLatestRelease(repo, _currentVersion, true);
-                if (this.IsDisposed) return;
+                string foundVer = null;
+                string foundUrl = null;
+                string foundSha256 = null;
+                string foundChecksumUrl = null;
+                string foundAssetName = null;
+                string foundHtmlUrl = null;
+                string releaseName = null;
+                string releaseNotes = null;
+                string logMessage = null;
+                bool isNewer = false;
 
                 try
                 {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (this.IsDisposed) return;
-                        _progressBar.Style = ProgressBarStyle.Blocks;
-                        _progressBar.Value = 0;
-                        _btnCheck.Enabled = true;
+                    ConfigureTls();
 
-                        if (_onCheckCompleted != null)
+                    string expectedDownloadPrefix = string.Format("https://github.com/{0}/releases/download/", repo);
+                    string expectedHtmlPrefix = string.Format("https://github.com/{0}/", repo);
+
+                    // 1. Check GitHub Releases API for this exact repository only
+                    try
+                    {
+                        string apiUrl = string.Format("https://api.github.com/repos/{0}/releases/latest", repo);
+                        using (WebClient wc = new WebClient())
                         {
-                            try { _onCheckCompleted(checkRes); } catch { }
+                            wc.Encoding = Encoding.UTF8;
+                            wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater/" + _currentVersion);
+                            wc.Headers.Add("Accept", "application/vnd.github+json");
+                            string json = wc.DownloadString(apiUrl);
+                            Dictionary<string, object> root = SimpleJsonParser.Parse(json) as Dictionary<string, object>;
+                            if (root != null)
+                            {
+                                string tag = GetDictString(root, "tag_name");
+                                if (!string.IsNullOrEmpty(tag))
+                                {
+                                    foundVer = tag.Trim().TrimStart('v', 'V');
+                                    releaseName = GetDictString(root, "name");
+                                    releaseNotes = GetDictString(root, "body");
+                                    string htmlUrl = GetDictString(root, "html_url");
+                                    if (!string.IsNullOrEmpty(htmlUrl) && htmlUrl.StartsWith(expectedHtmlPrefix, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        foundHtmlUrl = htmlUrl;
+                                    }
+
+                                    if (root.ContainsKey("assets") && root["assets"] is List<object>)
+                                    {
+                                        List<object> assets = (List<object>)root["assets"];
+                                        foreach (object assetObj in assets)
+                                        {
+                                            Dictionary<string, object> asset = assetObj as Dictionary<string, object>;
+                                            if (asset == null) continue;
+                                            string aName = GetDictString(asset, "name") ?? "";
+                                            string aUrl = GetDictString(asset, "browser_download_url") ?? "";
+                                            if (!aUrl.StartsWith(expectedDownloadPrefix, StringComparison.OrdinalIgnoreCase))
+                                                continue;
+
+                                            if (foundUrl == null && aName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                foundUrl = aUrl;
+                                                foundAssetName = aName;
+                                                string digest = GetDictString(asset, "digest");
+                                                if (!string.IsNullOrEmpty(digest) && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                                                {
+                                                    string hex = digest.Substring("sha256:".Length).Trim();
+                                                    if (Regex.IsMatch(hex, @"^[A-Fa-f0-9]{64}$"))
+                                                        foundSha256 = hex.ToLowerInvariant();
+                                                }
+                                            }
+                                            else if (foundChecksumUrl == null &&
+                                                     (aName.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase) ||
+                                                      aName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
+                                                      aName.Equals("SHA256SUMS", StringComparison.OrdinalIgnoreCase)))
+                                            {
+                                                foundChecksumUrl = aUrl;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    // 2. Fallback: Check raw repository VERSION file (read-only check; does NOT download or compile source)
+                    if (string.IsNullOrEmpty(foundVer))
+                    {
+                        string[] branches = new string[] { "main", "master" };
+                        for (int i = 0; i < branches.Length && string.IsNullOrEmpty(foundVer); i++)
+                        {
+                            try
+                            {
+                                string rawUrl = string.Format("https://raw.githubusercontent.com/{0}/{1}/VERSION", repo, branches[i]);
+                                using (WebClient wc = new WebClient())
+                                {
+                                    wc.Encoding = Encoding.UTF8;
+                                    wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater/" + _currentVersion);
+                                    string v = wc.DownloadString(rawUrl);
+                                    if (!string.IsNullOrWhiteSpace(v))
+                                    {
+                                        foundVer = v.Trim().TrimStart('v', 'V');
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    // 3. Retrieve changelog notes from CHANGELOG.md if not present in release body
+                    if (!string.IsNullOrEmpty(foundVer) && string.IsNullOrEmpty(releaseNotes))
+                    {
+                        string[] branches = new string[] { "main", "master" };
+                        for (int i = 0; i < branches.Length && string.IsNullOrEmpty(releaseNotes); i++)
+                        {
+                            try
+                            {
+                                string changelogUrl = string.Format("https://raw.githubusercontent.com/{0}/{1}/CHANGELOG.md", repo, branches[i]);
+                                using (WebClient cwc = new WebClient())
+                                {
+                                    cwc.Encoding = Encoding.UTF8;
+                                    cwc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater/" + _currentVersion);
+                                    string cl = cwc.DownloadString(changelogUrl);
+                                    if (!string.IsNullOrWhiteSpace(cl))
+                                    {
+                                        Match cm = Regex.Match(cl, @"(##\s*\[" + Regex.Escape(foundVer) + @"\][\s\S]*?)(?=\n##\s*\[|\Z)");
+                                        releaseNotes = cm.Success ? cm.Groups[1].Value.Trim() : cl.Trim();
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(foundVer))
+                    {
+                        isNewer = CompareVersions(foundVer, _currentVersion) > 0;
+                    }
+                    else
+                    {
+                        logMessage = "Could not retrieve a release or VERSION tag from https://github.com/" + repo + ".";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logMessage = "Error contacting GitHub: " + ex.Message;
+                }
+
+                SafeBeginInvoke((Action)(() =>
+                {
+                    _progressBar.Style = ProgressBarStyle.Blocks;
+                    _progressBar.Value = 0;
+                    _btnCheck.Enabled = true;
+
+                    if (!string.IsNullOrEmpty(foundVer))
+                    {
+                        _remoteVersion = foundVer;
+                        _downloadUrl = foundUrl;
+                        _expectedSha256 = foundSha256;
+                        _checksumFileUrl = foundChecksumUrl;
+                        _releaseAssetName = foundAssetName;
+                        _releasePageUrl = foundHtmlUrl;
+                        _latestChangelog = releaseNotes;
+                        _btnViewChangelog.Visible = true;
+
+                        AppendLog(string.Format("[REPOSITORY] Target: https://github.com/{0}", repo));
+                        AppendLog(string.Format("[STATUS] Installed Version: v{0}", _currentVersion));
+                        AppendLog(string.Format("[STATUS] GitHub Latest Version: v{0}", foundVer));
+
+                        if (!string.IsNullOrEmpty(releaseName))
+                        {
+                            AppendLog(string.Format("[RELEASE] {0}", releaseName), Color.FromArgb(37, 99, 235));
                         }
 
-                        if (checkRes != null && checkRes.Success && !string.IsNullOrEmpty(checkRes.LatestVersion))
+                        if (isNewer)
                         {
-                            _remoteVersion = checkRes.LatestVersion;
-                            _downloadUrl = checkRes.ExeDownloadUrl;
-                            _latestChangelog = checkRes.ChangelogText;
-                            _txtRepo.Text = checkRes.Repository;
-                            _btnViewChangelog.Visible = true;
+                            AppendLog(string.Format("\r\n>>> NEW VERSION AVAILABLE (v{0})! <<<", foundVer), Color.FromArgb(22, 163, 74));
 
-                            AppendLog(string.Format("[REPOSITORY] Target: https://github.com/{0}", checkRes.Repository));
-                            AppendLog(string.Format("[STATUS] Installed Version: v{0}", _currentVersion));
-                            AppendLog(string.Format("[STATUS] GitHub Latest Version: v{0}", checkRes.LatestVersion));
+                            bool hasVerifiedAsset = !string.IsNullOrEmpty(_downloadUrl) &&
+                                (!string.IsNullOrEmpty(_expectedSha256) || !string.IsNullOrEmpty(_checksumFileUrl));
 
-                            if (!string.IsNullOrEmpty(checkRes.ReleaseName))
+                            if (hasVerifiedAsset)
                             {
-                                AppendLog(string.Format("[RELEASE] {0}", checkRes.ReleaseName), Color.FromArgb(37, 99, 235));
-                            }
-
-                            if (checkRes.IsNewer)
-                            {
-                                AppendLog(string.Format("\r\n>>> NEW VERSION AVAILABLE (v{0})! <<<", checkRes.LatestVersion), Color.FromArgb(22, 163, 74));
-                                AppendLog("Click 'Update & Restart' below to pull the latest version and restart the application, or click 'View Changelog' to review changes.");
+                                _canAutoInstall = true;
                                 _btnUpdate.UseMnemonic = false;
                                 _btnUpdate.Text = "Update & Restart";
                                 _btnUpdate.Enabled = true;
-
-                                ShowChangelogPopup();
+                                AppendLog("Verified release binary with SHA-256 checksum found.");
+                                AppendLog("Click 'Update & Restart' to download, verify, swap, and restart safely.");
                             }
                             else
                             {
-                                AppendLog("\r\n[UP TO DATE] You are running the latest version of Account Lockout Helper.", Color.FromArgb(22, 163, 74));
-                                AppendLog("Click 'View Changelog' to review changes.");
+                                _canAutoInstall = false;
                                 _btnUpdate.UseMnemonic = false;
-                                _btnUpdate.Text = "Update & Restart";
-                                _btnUpdate.Enabled = false;
+                                _btnUpdate.Text = "Open Release Page";
+                                _btnUpdate.Enabled = true;
+                                AppendLog("No SHA-256 verified .exe release asset was found for this version.");
+                                AppendLog("For security, on-host source compilation is disabled.");
+                                AppendLog("Click 'Open Release Page' to review and download the update from GitHub.");
                             }
+
+                            ShowChangelogPopup();
                         }
                         else
                         {
-                            string err = (checkRes != null && !string.IsNullOrEmpty(checkRes.Error))
-                                ? checkRes.Error
-                                : "No release found on GitHub. Check repository name and connection.";
-                            AppendLog("[ERROR] " + err, Color.FromArgb(220, 38, 38));
+                            AppendLog("\r\n[UP TO DATE] You are running the latest version of Account Lockout Helper.", Color.FromArgb(22, 163, 74));
+                            AppendLog("Click 'View Changelog' to review changes.");
+                            _canAutoInstall = false;
+                            _btnUpdate.UseMnemonic = false;
+                            _btnUpdate.Text = "Update & Restart";
+                            _btnUpdate.Enabled = false;
                         }
-                    }));
-                }
-                catch { }
+                    }
+                    else
+                    {
+                        AppendLog("[ERROR] " + (logMessage ?? "No release found on GitHub. Check repository name and connection."), Color.FromArgb(220, 38, 38));
+                    }
+                }));
             });
         }
 
-        private void StartDownloadAndSelfUpdate()
+        private static int CompareVersions(string v1, string v2)
+        {
+            try
+            {
+                string c1 = Regex.Replace(v1, @"[^\d\.]", "").Trim('.');
+                string c2 = Regex.Replace(v2, @"[^\d\.]", "").Trim('.');
+                Version ver1 = new Version(c1);
+                Version ver2 = new Version(c2);
+                return ver1.CompareTo(ver2);
+            }
+            catch
+            {
+                return string.Compare(v1, v2, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private void StartVerifiedBinaryUpdate()
         {
             if (_isDownloading) return;
             _isDownloading = true;
@@ -5368,161 +5614,103 @@ namespace DomainLockoutHelper
             _btnClose.Enabled = false;
             _progressBar.Style = ProgressBarStyle.Marquee;
 
-            string repo = _txtRepo.Text.Trim();
             string exeDownloadUrl = _downloadUrl;
+            string expectedHash = _expectedSha256;
+            string checksumUrl = _checksumFileUrl;
+            string assetName = _releaseAssetName;
+            string currentExePath = Application.ExecutablePath;
+            string stagedExePath = currentExePath + ".update.tmp";
+            string backupExePath = currentExePath + ".old";
 
             AppendLog("\r\n========================================================");
-            AppendLog("[UPDATE] Starting update process...");
+            AppendLog("[UPDATE] Starting verified release download...");
 
             ThreadPool.QueueUserWorkItem(state =>
             {
-                string stagingDir = Path.Combine(AppDomainHelper.AppDataRoot, "Updates");
-                if (!Directory.Exists(stagingDir)) Directory.CreateDirectory(stagingDir);
-                string newExePath = Path.Combine(stagingDir, "AccountLockoutHelper_new.exe");
                 string error = null;
+                bool backupMoved = false;
 
                 try
                 {
-                    try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls; } catch { }
+                    ConfigureTls();
 
-                    if (!AppDomainHelper.IsValidGitHubRepoSlug(repo))
+                    // 1. Resolve SHA-256 checksum from companion file if GitHub API digest wasn't present
+                    if (string.IsNullOrEmpty(expectedHash) && !string.IsNullOrEmpty(checksumUrl))
                     {
-                        throw new Exception("Invalid GitHub repository slug. Expected format: owner/repo.");
-                    }
-
-                    bool downloadSuccess = false;
-
-                    if (!string.IsNullOrEmpty(exeDownloadUrl))
-                    {
-                        if (!AppDomainHelper.IsAllowedGitHubUrl(exeDownloadUrl))
+                        AppendLog("[VERIFY] Downloading release SHA-256 checksum...");
+                        using (WebClient cwc = new WebClient())
                         {
-                            throw new Exception("Blocked release asset download URL outside official GitHub domains.");
-                        }
-
-                        AppendLog("[DOWNLOAD] Downloading compiled executable asset from GitHub...");
-                        using (WebClient wc = new WebClient())
-                        {
-                            wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater");
-                            wc.DownloadFile(exeDownloadUrl, newExePath);
-                            if (File.Exists(newExePath) && new FileInfo(newExePath).Length > 10000)
-                            {
-                                byte[] header = new byte[2];
-                                using (FileStream fs = File.OpenRead(newExePath))
-                                {
-                                    int readBytes = fs.Read(header, 0, 2);
-                                    if (readBytes == 2 && header[0] == 0x4D && header[1] == 0x5A)
-                                    {
-                                        downloadSuccess = true;
-                                        AppendLog("[DOWNLOAD] Binary download & PE header check complete (" + new FileInfo(newExePath).Length + " bytes).");
-                                    }
-                                    else
-                                    {
-                                        try { File.Delete(newExePath); } catch { }
-                                        throw new Exception("Downloaded release executable failed PE header validation.");
-                                    }
-                                }
-                            }
+                            cwc.Encoding = Encoding.UTF8;
+                            cwc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater/" + _currentVersion);
+                            string checksumText = cwc.DownloadString(checksumUrl);
+                            expectedHash = ExtractSha256Hex(checksumText, assetName);
                         }
                     }
 
-                    if (!downloadSuccess)
+                    if (string.IsNullOrEmpty(expectedHash) || !Regex.IsMatch(expectedHash, @"^[A-Fa-f0-9]{64}$"))
                     {
-                        AppendLog("[PULL] Pulling source code (Program-Code.cs) from GitHub...");
-                        string rawCsUrl = string.Format("https://raw.githubusercontent.com/{0}/main/Program-Code.cs", repo);
-                        string tempCsPath = Path.Combine(stagingDir, "Program-Code_new.cs");
-
-                        using (WebClient wc = new WebClient())
-                        {
-                            wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater");
-                            try
-                            {
-                                wc.DownloadFile(rawCsUrl, tempCsPath);
-                            }
-                            catch
-                            {
-                                string rawCsMaster = string.Format("https://raw.githubusercontent.com/{0}/master/Program-Code.cs", repo);
-                                wc.DownloadFile(rawCsMaster, tempCsPath);
-                            }
-                        }
-
-                        if (!File.Exists(tempCsPath) || new FileInfo(tempCsPath).Length < 5000)
-                        {
-                            throw new Exception("Downloaded Program-Code.cs file is missing or corrupt.");
-                        }
-
-                        string sourceCheck = File.ReadAllText(tempCsPath);
-                        if (!sourceCheck.Contains("namespace DomainLockoutHelper") || !sourceCheck.Contains("APP_VERSION"))
-                        {
-                            try { File.Delete(tempCsPath); } catch { }
-                            throw new Exception("Downloaded Program-Code.cs failed structural integrity check.");
-                        }
-
-                        AppendLog("[COMPILE] Compiling updated code natively using Microsoft C# compiler (csc.exe)...");
-
-                        string sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
-                        if (string.IsNullOrEmpty(sysRoot)) sysRoot = "C:\\Windows";
-                        string cscPath = Path.Combine(sysRoot, @"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
-                        if (!File.Exists(cscPath))
-                        {
-                            cscPath = Path.Combine(sysRoot, @"Microsoft.NET\Framework\v4.0.30319\csc.exe");
-                        }
-
-                        if (!File.Exists(cscPath))
-                        {
-                            throw new Exception("Could not locate csc.exe compiler in Microsoft.NET Framework v4.0.30319.");
-                        }
-
-                        string cscArgs = string.Format(
-                            "/target:winexe /platform:anycpu /optimize+ /out:\"{0}\" \"{1}\" /reference:System.dll,System.Core.dll,System.DirectoryServices.dll,System.DirectoryServices.AccountManagement.dll,System.Windows.Forms.dll,System.Drawing.dll",
-                            newExePath,
-                            tempCsPath);
-
-                        ProcessStartInfo cscPsi = new ProcessStartInfo(cscPath, cscArgs);
-                        cscPsi.CreateNoWindow = true;
-                        cscPsi.UseShellExecute = false;
-                        cscPsi.RedirectStandardOutput = true;
-                        cscPsi.RedirectStandardError = true;
-
-                        using (Process cscProc = Process.Start(cscPsi))
-                        {
-                            string cscOut = cscProc.StandardOutput.ReadToEnd();
-                            string cscErr = cscProc.StandardError.ReadToEnd();
-                            cscProc.WaitForExit();
-
-                            if (cscProc.ExitCode != 0 || !File.Exists(newExePath))
-                            {
-                                throw new Exception("Compilation failed (Exit " + cscProc.ExitCode + "):\r\n" + cscOut + "\r\n" + cscErr);
-                            }
-                        }
-
-                        AppendLog("[COMPILE] Compilation succeeded: New AccountLockoutHelper.exe generated.");
-                        try { File.Delete(tempCsPath); } catch { }
+                        throw new Exception("A valid SHA-256 checksum could not be retrieved for this release. Update aborted.");
                     }
 
-                    string currentExePath = Application.ExecutablePath;
-                    string backupExePath = Path.Combine(stagingDir, "AccountLockoutHelper_prev.exe");
-                    AppendLog("[SWAP] Updating executable cleanly in place...");
+                    // 2. Download directly to sibling staging file (same volume for atomic rename swap)
+                    if (File.Exists(stagedExePath))
+                    {
+                        try { File.Delete(stagedExePath); } catch { }
+                    }
 
-                    try { if (File.Exists(backupExePath)) File.Delete(backupExePath); } catch { }
+                    AppendLog("[DOWNLOAD] Downloading verified release binary...");
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "AccountLockoutHelper-Updater/" + _currentVersion);
+                        wc.DownloadFile(exeDownloadUrl, stagedExePath);
+                    }
+
+                    // 3. Validate PE header and SHA-256 checksum
+                    if (!HasPeHeader(stagedExePath))
+                    {
+                        throw new Exception("Downloaded file is not a valid Windows executable (MZ header/size check failed).");
+                    }
+
+                    string actualHash = ComputeFileSha256(stagedExePath);
+                    if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new Exception(string.Format("SHA-256 checksum mismatch!\r\nExpected: {0}\r\nActual:   {1}", expectedHash, actualHash));
+                    }
+
+                    AppendLog("[VERIFY] SHA-256 checksum verified: " + actualHash, Color.FromArgb(22, 163, 74));
+
+                    // 4. In-process atomic rename swap (no cmd.exe, no batch script, no csc.exe)
+                    if (File.Exists(backupExePath))
+                    {
+                        try { File.Delete(backupExePath); } catch { }
+                    }
+
+                    AppendLog("[SWAP] Swapping executable in place...");
                     File.Move(currentExePath, backupExePath);
-                    File.Copy(newExePath, currentExePath, true);
-                    try { File.Delete(newExePath); } catch { }
+                    backupMoved = true;
+                    File.Move(stagedExePath, currentExePath);
 
-                    AppendLog("[RESTART] Launching updated AccountLockoutHelper.exe...", Color.FromArgb(22, 163, 74));
-                    Process.Start(new ProcessStartInfo(currentExePath));
+                    AppendLog("[RESTART] Launching updated application...", Color.FromArgb(22, 163, 74));
+                    Process.Start(new ProcessStartInfo(currentExePath) { UseShellExecute = true });
 
-                    Thread.Sleep(350);
-
-                    this.BeginInvoke((Action)(() =>
+                    SafeBeginInvoke((Action)(() =>
                     {
                         Application.Exit();
-                        Environment.Exit(0);
                     }));
                 }
                 catch (Exception ex)
                 {
                     error = ex.Message;
-                    this.BeginInvoke((Action)(() =>
+                    if (backupMoved && !File.Exists(currentExePath) && File.Exists(backupExePath))
+                    {
+                        try { File.Move(backupExePath, currentExePath); } catch { }
+                    }
+                    if (File.Exists(stagedExePath))
+                    {
+                        try { File.Delete(stagedExePath); } catch { }
+                    }
+
+                    SafeBeginInvoke((Action)(() =>
                     {
                         _isDownloading = false;
                         _btnCheck.Enabled = true;

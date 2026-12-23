@@ -27,7 +27,7 @@ echo.
 echo Compiling Program-Code.cs into AccountLockoutHelper.exe...
 echo.
 
-"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /out:"%~dp0AccountLockoutHelper.exe" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll "%~dp0Program-Code.cs"
+"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /win32manifest:"%~dp0app.manifest" /out:"%~dp0AccountLockoutHelper.exe" /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll "%~dp0Program-Code.cs"
 
 if %ERRORLEVEL% NEQ 0 goto :BUILD_FAILED
 
