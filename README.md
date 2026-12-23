@@ -18,6 +18,17 @@ A domain-agnostic, zero-installation administrative troubleshooting tool for Ent
 
 ---
 
+## Two Editions (v1.3.0)
+
+Choose the edition that matches how and where you administer Active Directory:
+
+| Edition | Executable / Source / Build Script | Best For | Remote Auth & EDR Profile |
+| :--- | :--- | :--- | :--- |
+| **Domain-Joined Zero-EDR Edition** | `AccountLockoutHelper.exe`<br>`Program-Code.cs` + `Build-Executable.cmd` | **Domain-joined Windows PCs & servers** | Uses **Integrated Windows Auth only**. Zero DPAPI/PBKDF2 crypto, zero credential vaults, zero P/Invoke (`DllImport`), zero `System.Security.dll`. Cleanest possible profile for strict SentinelOne / CrowdStrike / Defender MDR/EDR policies. |
+| **Multi-Domain & Credential-Vault Edition** | `AccountLockoutHelper-MultiDomain.exe`<br>`Program-Code-MultiDomain.cs` + `Build-MultiDomain.cmd` | **Non-domain-joined laptops, jump boxes, MSPs & multi-forest admins** | Saves encrypted per-domain profiles (`ProtectedData` + optional PBKDF2 Master Passphrase) and uses Win32 `CreateProcessWithLogonW` (`netonly`) + `WNetAddConnection2W` (`IPC$`) so QUSER, Event Logs, logoff, and reboot all work from non-domain machines. *Note: strict EDR sensors may flag Win32 logon/network credential APIs.* |
+
+---
+
 ## Key Capabilities
 
 - **Domain Lockout & Password Policy Discovery:**
@@ -58,25 +69,26 @@ A domain-agnostic, zero-installation administrative troubleshooting tool for Ent
   - Runs a fast ICMP Ping test (1000ms timeout) reporting online status and roundtrip latency.
   - Resolves host DNS IPv4/IPv6 addresses and verifies network reachability without triggering EDR computer object discovery alerts.
 
-- **Non-Domain Joined Machine Support & Domain Switcher (v1.2.0):**
-  - Enables execution from standalone support laptops, home labs, jump boxes, and non-domain joined workstations.
-  - Preserves standard default behavior: automatically interrogates the local joined domain on launch with integrated credentials.
-  - The top-right **"Switch Domain / Auth"** button allows specifying a target domain or Domain Controller FQDN with credentials at any time.
-  - Saves the last used domain and username for fast switching across app restarts (**passwords are strictly kept in volatile memory only and never saved to disk or registry**).
-  - Automatically resets and re-runs the investigation upon connecting, providing full access to all forensic and remediation tools.
+- **Multi-Domain Profiles, Protected Credential Storage & Non-Domain Remote Execution (Multi-Domain Edition):**
+  - *Available in `AccountLockoutHelper-MultiDomain.exe`:* Enables administrators on **non-domain-joined laptops** or across multiple Active Directory forests to save and switch named domain profiles via **"Switch Domain / Auth"** (`+ New`, `Rename`, `Delete`).
+  - **Non-Domain Remote Tool Bridging:** Invokes `quser.exe`, `qwinsta.exe`, `logoff.exe`, and `shutdown.exe` under explicit domain credentials via `CreateProcessWithLogonW` (`LOGON_NETCREDENTIALS_ONLY`) and establishes authenticated `IPC$` connections via `WNetAddConnection2W` so session lookup, remote logoff, reboot, and DC Event Log queries work from non-domain machines.
+  - **Startup Network Domain Routing:** Automatically detects the current domain via NIC DNS suffixes, `IPGlobalProperties`, and `DomainController.FindOne`, loading matching saved credentials or prompting to save a profile (`DomainSetupPromptDialog`).
+  - **Encryption Without & With Master Passphrase:** Saved domain passwords are encrypted on disk with Windows `ProtectedData` (`DataProtectionScope.CurrentUser`), and enabling **Master Passphrase** adds a startup launch lock (max 2 attempts) plus a **100,000-iteration PBKDF2 (`Rfc2898DeriveBytes`)** key layer, wiping volatile secrets on exit.
+  - **1-Strike Credential Safety Guard:** Any AD authentication rejection (`Logon Failure` / `0x8007052E`) immediately clears the affected profile's saved password before retrying, preventing accidental domain account lockouts.
 
-- **GitHub Repository Access & Header Button Grouping (v1.2.0):**
-  - **Grouped Header Actions:** Top header buttons are clearly organized for speed and distinguishability:
-    - `[GitHub]` and `[Update]` together for repository access and version management.
-    - `[Dark Mode]` and `[Switch Domain / Auth]` together for display and credential environment switching.
-    - `[Refresh Forensics (F5)]` isolated in bold blue for primary one-click forensic sweeps.
-  - Dedicated **"GitHub"** button opens the official project repository (`mkstewart88/AD-AccountLockoutHelper`) in the default web browser.
+- **Header Toolbar Workflow, GitHub Octocat & Live Update Badge (v1.3.0):**
+  - **Domain-Joined Zero-EDR Edition Toolbar (Left to Right):** `Version / Update Badge (v1.3.0)` -> `GitHub Octocat Icon` -> `Dark Mode` -> `Refresh Forensics (F5)`.
+  - **Multi-Domain Edition Toolbar (Left to Right):** `Version / Update Badge (v1.3.0)` -> `GitHub Octocat Icon` -> `Switch Domain / Auth` -> `Master Passphrase (Passphrase: ON/OFF)` -> `Dark Mode` -> `Refresh Forensics (F5)`.
+  - **Hardened GitHub Self-Updater:** Performs a deferred lightweight GitHub check after launch (displaying `v1.3.0` in cyan when current or `"Update Available"` in amber when newer), verifies HTTPS GitHub URLs and edition-matching `.exe` (`MZ` PE header) or `.cs` payloads before compiling via `csc.exe`, opens a scrollable changelog popup, and cleans up superseded `*_prev.exe` artifacts on startup.
 
-- **GitHub In-App Updater & Interactive Changelog (v1.2.0):**
-  - Built-in **"Update"** button in the top-right header automatically contacts GitHub to check for newer versions.
-  - Compares the installed release against GitHub Releases API and raw repository manifests (`VERSION` / `CHANGELOG.md`) over TLS 1.2.
-  - **Interactive Changelog Modal:** Automatically opens a scrollable popup displaying full release notes and changelog when an update is found, with an "OK" button and support for top-right "X", Enter, or Esc.
-  - **Reliable Self-Replacement Engine:** Clicking "Update & Restart" pulls the latest release (precompiled `.exe` or source code compiled via native `csc.exe` in ~2 seconds), hot-swaps the binary in-place, and restarts the updated executable automatically.
+- **Performance, Filtering, Scan Window & Concurrency Architecture:**
+  - **Account Filter & Configurable Lookback Window:** Includes an instant account/host filter box (`Filter:`) and selectable scan window (`24 Hours`, `7 Days` default, `30 Days`, `90 Days`) directly above the account lists while preserving user selection across account unlocks.
+  - **Bounded Parallel Forensics & Batch LDAP Lookups:** Scans multiple Domain Controllers and resolves PTR hostnames via bounded 4-thread parallel workers with per-DC progress reporting, single-pass XML event parsing, 25-account chunked historical LDAP queries, and monotonic sequence guards so rapid user/machine clicks never render stale results.
+  - **Managed Resource & Input Hardening:** Applies RFC 4515 LDAP filter escaping, strict XPath escaping, validated `quser.exe` / `qwinsta.exe` / `logoff.exe` / `shutdown.exe` arguments, deterministic `IDisposable` disposal across directory/handle objects, and persistent Dark Mode across Registry and `settings.ini`.
+
+- **Enterprise MDR/EDR Safe Engineering & Testing Verification:**
+  - **Domain-Joined Zero-EDR Edition (`Program-Code.cs`):** Pure managed `.NET` execution with Integrated Windows Authentication only—zero `DllImport`/P/Invoke, zero DPAPI/PBKDF2/SHA256/AES crypto, zero `SecureString`, zero `psi.UserName`/`psi.Password`, zero `NetworkInterface`/`IPGlobalProperties` enumeration, zero `TcpClient` socket scans, zero `System.Security.dll`, and zero auxiliary `.cmd` update scripts.
+  - **Multi-Domain Edition (`Program-Code-MultiDomain.cs`):** Retains bounded 4-thread parallel DC scans and read-only XPath/LDAP queries while explicitly enabling `CreateProcessWithLogonW`, `WNetAddConnection2W`, and `ProtectedData`/PBKDF2 credential vaults for non-domain-joined execution.
 
 - **Strict Active vs. Historical Separation:**
   - **Currently Locked Out:** Evaluates Active Directory Service Interfaces (`IsAccountLocked`) and domain lockout duration policies to display *only* users who are actively locked out right now.
@@ -101,7 +113,7 @@ A domain-agnostic, zero-installation administrative troubleshooting tool for Ent
 
 - **Privacy-First Architecture:**
   - Designed for secure environments: Runs entirely offline on the administrator's local machine. 
-  - Zero telemetry, zero data storage, and zero data transmission to external servers. Passwords are never persisted.
+  - Runs locally on the administrator's machine with zero telemetry and zero unauthorized data transmission. Optional saved credentials are never written in plaintext—they are encrypted locally via Windows DPAPI (`DataProtectionScope.CurrentUser`) with optional PBKDF2 Master Passphrase key binding.
   - Deterministic operation based strictly on local Active Directory Service Interfaces and Windows Security Event Logs.
 
 ---
@@ -109,8 +121,10 @@ A domain-agnostic, zero-installation administrative troubleshooting tool for Ent
 ## Zero-Dependency Architecture & Portability
 
 ### System Requirements & Permissions
-- **Environment:** Windows 11, Windows 10, or Windows Server 2025/2022/2019/2016. Can run on a **domain-joined PC** (auto-detects local domain) or a **non-domain joined PC** (via the top-right "Switch Domain / Auth" button).
-- **Permissions:** Target credentials must possess Active Directory read permissions, Security Event Log read permissions, and Account Operator / Domain Admin rights for account unlocks and password resets.
+- **Environment:** Windows 11, Windows 10, or Windows Server 2025/2022/2019/2016.
+  - Use **`AccountLockoutHelper.exe`** on **domain-joined PCs** running under your domain administrator Windows session (Zero-EDR footprint).
+  - Use **`AccountLockoutHelper-MultiDomain.exe`** on **non-domain-joined PCs**, support laptops, or multi-domain jump boxes (connect via **"Switch Domain / Auth"**).
+- **Permissions:** Active credentials must possess Active Directory read permissions, Security Event Log read permissions, and Account Operator / Domain Admin rights for account unlocks, password resets, and remote session management.
 - **RSAT:** Zero external RSAT installation required; uses native .NET interfaces.
 
 ---
@@ -118,27 +132,32 @@ A domain-agnostic, zero-installation administrative troubleshooting tool for Ent
 ### Distribution Files
 | File | Description |
 | :--- | :--- |
-| **`Build-Executable.cmd`** | The single one-click compiler script that compiles `Program-Code.cs` into `AccountLockoutHelper.exe` using the built-in Windows `.NET` C# compiler (`csc.exe`). |
-| **`Program-Code.cs`** | Pure C# source code utilizing standard .NET Framework libraries (`System.DirectoryServices`, `System.Windows.Forms`). |
+| **`Build-Executable.cmd`** | Compiles `Program-Code.cs` into `AccountLockoutHelper.exe` (**Domain-Joined Zero-EDR Edition**) using built-in `csc.exe`. |
+| **`Program-Code.cs`** | Pure C# source for the Domain-Joined Zero-EDR Edition (Integrated Windows Auth only). |
+| **`Build-MultiDomain.cmd`** | Compiles `Program-Code-MultiDomain.cs` into `AccountLockoutHelper-MultiDomain.exe` (**Multi-Domain & Credential-Vault Edition**). |
+| **`Program-Code-MultiDomain.cs`** | C# source for the Multi-Domain Edition (Profiles, DPAPI/PBKDF2 vaults, `CreateProcessWithLogonW`, `WNetAddConnection2W`). |
 
 ---
 
 ## How to Build & Run
 
-### Step 1: Run `Build-Executable.cmd` to Compile
-1. Double-click **`Build-Executable.cmd`** in the repository directory.
-2. The script locates the built-in Microsoft .NET C# compiler (`csc.exe`) and compiles `Program-Code.cs` into `AccountLockoutHelper.exe` in ~2 seconds.
-3. Once compilation finishes, the script asks if you want to launch `AccountLockoutHelper.exe` immediately!
+### Step 1: Run a Build Script to Compile
+1. Double-click **`Build-Executable.cmd`** for the **Domain-Joined Zero-EDR Edition** (`AccountLockoutHelper.exe`), OR double-click **`Build-MultiDomain.cmd`** for the **Multi-Domain Edition** (`AccountLockoutHelper-MultiDomain.exe`).
+2. Each script locates the built-in Microsoft .NET C# compiler (`csc.exe`) and compiles its matching `.cs` source file in ~2 seconds.
+3. Once compilation finishes, the script asks if you want to launch the generated `.exe` immediately!
 
-### Step 2: Run or Distribute `AccountLockoutHelper.exe`
-1. Double-click the generated **`AccountLockoutHelper.exe`**.
-2. The native application launches immediately on screen.
-3. **Standalone Deployment Note:** Once compiled, **only `AccountLockoutHelper.exe` is required**. You can copy just the `.exe` file to a network share, USB flash drive, or any domain-joined PC. All source files (`.cs`), build scripts (`.cmd`), and documentation can be left behind or deleted. It runs as a single, self-contained portable executable with zero dependencies or installation required!
+### Step 2: Run or Distribute the Compiled `.exe`
+1. Double-click **`AccountLockoutHelper.exe`** (or **`AccountLockoutHelper-MultiDomain.exe`**).
+2. **Standalone Deployment Note:** Once compiled, **only the single `.exe` file is required**. You can copy just that `.exe` to a network share, USB flash drive, or Windows PC without any `.cs`, `.cmd`, or external DLL files.
 
 ### Manual Compilation (Alternative)
 If you prefer to compile manually from Command Prompt or PowerShell:
 ```cmd
-%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:AccountLockoutHelper.exe Program-Code.cs
+:: Domain-Joined Zero-EDR Edition (no System.Security.dll needed)
+%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
+
+:: Multi-Domain Edition
+%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper-MultiDomain.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll /r:System.Security.dll Program-Code-MultiDomain.cs
 ```
 
 ---

@@ -10,6 +10,7 @@ Desktop.ini
 # .NET & C# Compilation Artifacts
 *.exe
 AccountLockoutHelper.exe
+AccountLockoutHelper-MultiDomain.exe
 *.obj
 *.pdb
 *.suo

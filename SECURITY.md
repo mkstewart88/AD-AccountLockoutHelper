@@ -22,9 +22,12 @@ Domain Lockout Helper is engineered for high-security environments, including he
   - **Unlock User:** Clears the user's `lockoutTime` attribute on the domain controller.
   - **Reset Password:** Updates the user's password using the standard Windows API (`SetPassword`) when explicitly confirmed by the administrator.
 
-### 3. Enterprise EDR Compatibility
-- The application is specifically designed to run without triggering endpoint detection and response (EDR) false positives (such as SentinelOne, CrowdStrike Falcon, Carbon Black, and Microsoft Defender for Endpoint).
-- Broad directory sweeps (e.g., querying all domain computer objects) are intentionally omitted in favor of direct caller IP / hostname DNS lookup and ICMP ping.
+### 3. Enterprise EDR Compatibility & Two-Edition Architecture (v1.3.0)
+- **Domain-Joined Zero-EDR Edition (`Program-Code.cs` / `AccountLockoutHelper.exe`):**
+  - Specifically engineered to operate on strict EDR/XDR-monitored endpoints (SentinelOne, CrowdStrike Falcon, Carbon Black, Microsoft Defender for Endpoint) with **zero P/Invoke (`DllImport`)**, **zero DPAPI/PBKDF2/AES/SHA256 cryptography**, **zero `SecureString` or explicit credential handling**, **zero `NetworkInterface`/`IPGlobalProperties` probes**, **zero raw socket port scans**, and **zero `System.Security.dll` dependency**. All directory and event operations authenticate strictly via Integrated Windows Authentication.
+- **Multi-Domain & Credential-Vault Edition (`Program-Code-MultiDomain.cs` / `AccountLockoutHelper-MultiDomain.exe`):**
+  - Designed for non-domain-joined workstations and multi-forest administration where explicit credentials are required. Uses `ProtectedData` (`DataProtectionScope.CurrentUser`), optional 100,000-iteration PBKDF2 (`Rfc2898DeriveBytes`) Master Passphrase protection, `CreateProcessWithLogonW`, and `WNetAddConnection2W` (`IPC$`), plus a 1-strike credential circuit breaker to prevent domain account lockouts. Because these Win32 credential and network authentication APIs can trigger strict behavioral EDR alerts, use the Domain-Joined Zero-EDR Edition on monitored domain machines.
+- In both editions, broad directory sweeps (e.g., enumerating all domain computer objects) are intentionally omitted in favor of targeted single-object AD lookups, bounded 4-thread parallel DC scans, and scoped read-only XPath event filters.
 
 ---
 

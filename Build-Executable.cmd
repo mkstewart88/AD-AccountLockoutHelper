@@ -4,7 +4,7 @@ title Build Account Lockout Helper Executable
 cd /d "%~dp0"
 
 echo ======================================================================
-echo Domain Lockout Helper - Executable Compiler
+echo Domain Lockout Helper - Domain-Joined Zero-EDR Edition Compiler
 echo ======================================================================
 echo.
 

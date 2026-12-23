@@ -7,6 +7,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.0] - 2026-12-08
+
+### Split Architecture: Two Purpose-Built Editions
+- **Edition 1 — Domain-Joined Zero-EDR Edition (`Program-Code.cs` -> `Build-Executable.cmd` -> `AccountLockoutHelper.exe`):**
+  - Engineered exclusively for **domain-joined Windows workstations and servers** using native **Integrated Windows Authentication** with zero credential prompts or stored secrets.
+  - Strictly **zero EDR / MDR behavioral triggers**: removed all DPAPI (`ProtectedData`), PBKDF2/`Rfc2898DeriveBytes`, `SHA256`, `SecureString`, `System.Security.dll`, `psi.UserName`/`psi.Password`, unmanaged `DllImport` P/Invoke calls, `NetworkInterface`/`IPGlobalProperties` probes, `TcpClient` socket scans, and profile/passphrase dialogs.
+  - Streamlined 4-button top-right header toolbar: `[v1.3.0 / Update Available]` -> `[GitHub Octocat]` -> `[Dark Mode]` -> `[Refresh Forensics (F5)]`.
+  - All core forensic capabilities work natively: multi-DC Event 4740/4771/4625/4776/4767/4724/4624 queries, Caller Computers & Notable Client IPs, AD Computer Inspection, `quser.exe` / `qwinsta.exe` / TerminalServices LSM Event Log session enumeration, remote logoff (`logoff.exe`), workstation reboot (`shutdown.exe`), account unlock, and password reset.
+- **Edition 2 — Multi-Domain & Credential-Vault Edition (`Program-Code-MultiDomain.cs` -> `Build-MultiDomain.cmd` -> `AccountLockoutHelper-MultiDomain.exe`):**
+  - Built for **non-domain-joined workstations, support laptops, jump boxes, and multi-domain/multi-forest administrators**.
+  - Upgrades remote tool execution (`quser.exe`, `qwinsta.exe`, `logoff.exe`, `shutdown.exe`) on non-domain hosts using Win32 `CreateProcessWithLogonW` (`LOGON_NETCREDENTIALS_ONLY` / `/netonly` equivalent) and native SMB `IPC$` session setup via `WNetAddConnection2W` before Event Log and remote RPC calls.
+  - Preserves Multi-Domain Profiles (`Switch Domain / Auth`), Windows `ProtectedData` credential vaults, optional 100,000-iteration PBKDF2 `Master Passphrase` lock, startup network domain auto-detection, and the 1-Strike Credential Safety Guard.
+  - *Tradeoff Note:* Because this edition invokes Win32 `advapi32.dll` (`CreateProcessWithLogonW`) and `mpr.dll` (`WNetAddConnection2W`) plus credential vault/KDF APIs to bridge non-domain authentication, strict enterprise EDR sensors may flag those APIs. Use the **Domain-Joined Zero-EDR Edition** on domain-joined monitored endpoints.
+
+### Changed (Both Editions)
+- **7-Day Default Lookback Window:** Changed default Security Log scan lookback window (`_scanWindowDays`) from `90` days to **`7 Days`** (`24 Hours`, `7 Days` default, `30 Days`, `90 Days`) for faster multi-DC log collection out of the box.
+- **Edition-Aware GitHub Self-Updater:** `AccountLockoutHelper.exe` pulls standard release `.exe` / `Program-Code.cs` updates (filtering out `*MultiDomain*.exe` assets), while `AccountLockoutHelper-MultiDomain.exe` pulls `*MultiDomain*.exe` assets or compiles `Program-Code-MultiDomain.cs`.
+
+---
+
+## [1.2.4] - 2026-12-07
+
+### Security Hardening
+- **Stronger PBKDF2 Key Derivation (Items 1 & 2):**
+  - Increased default Master Passphrase PBKDF2 iteration count (`DEFAULT_KDF_ITERATIONS`) from `10,000` to `100,000` for newly created and changed passphrases while preserving full backward compatibility for existing vaults storing lower `Iterations`/`PassIterations` metadata.
+  - Eliminated redundant key derivation calls during Master Passphrase changes and vault re-sealing so passphrases are derived once per operation.
+- **Session Memory Hygiene (Item 3):**
+  - Added explicit volatile secret clearing in `FormClosing` and `Dispose` so `_customPassword` and `_sessionMasterPassphrase` are scrubbed from memory immediately upon application exit.
+- **LDAP Filter & Event Log XPath Injection Prevention (Items 4 & 5):**
+  - Added RFC 4515 LDAP filter escaping (`EscapeLdapFilterValue`) for dynamic user/computer filters in `UnlockAccountClick` and `RenderComputerAdDetails`.
+  - Added strict XPath value sanitization (`SanitizeXPathValue`) on account query clauses passed into `FetchTargetedForensicEventsList` (`EventLogQuery`).
+- **GitHub URL, Repository Slug & Downloaded Payload Validation (Items 6 & 7):**
+  - Added `IsValidGitHubRepoSlug` (`owner/repo` format check) and `IsAllowedGitHubUrl` (strict HTTPS allowlist restricted to `github.com`, `api.github.com`, `raw.githubusercontent.com`, and `objects.githubusercontent.com`) in `OpenGitHubClick` and `UpdateDialog`.
+  - Added `MZ` PE header verification for downloaded `.exe` update payloads, structural class/entrypoint validation on downloaded `Program-Code_new.cs` source before `csc.exe` compilation, and automatic startup cleanup of superseded `Updates\AccountLockoutHelper_prev.exe` artifacts.
+- **Remote Tool Argument Validation (Item 8):**
+  - Added `IsValidRemoteTarget` (blocking flag injection `-...` and shell metacharacters) and `IsValidSessionId` (numeric check) guarding all invocations of `quser.exe` (`QueryQUserAsync`) and `shutdown.exe` (`RebootComputerClick`, `LogoffUserClick`).
+
+### Performance & Concurrency
+- **Bounded Parallel Multi-DC Log Scans & Parallel PTR Resolution (Items 9 & 10):**
+  - Added `RunBoundedParallel` (capped at max 4 concurrent threads) to scan multiple Domain Controllers in parallel during `StartRefreshAsync` and `FetchTargetedForensicEventsList`, delivering up to ~3-4x faster multi-DC log collection while maintaining low-noise enterprise EDR/XDR telemetry.
+  - Parallelized reverse DNS PTR lookups across notable client IPs using `ResolvePtrWithTimeout` (1500ms bounded lookup) backed by a thread-safe `_ptrCache`.
+- **Single-Pass XML Event Parsing & Batched Historical LDAP Queries (Items 11 & 12):**
+  - Parsed `EventRecord.ToXml()` once per record in `GetNamedEventDataFromXml` instead of making repeated per-field XML serialization calls.
+  - Replaced N+1 sequential `FindOne()` calls for historical accounts with 25-account chunked LDAP batch queries (`HistoricalAdInfo`) plus automatic fallback for incomplete batches.
+- **Stale-Worker Race Guards, Immutable Auth Snapshots & GDI Resource Reuse (Items 13 & 14):**
+  - Added `AuthSnapshot` plus monotonic `_scanLoadSeq`, `_accountLoadSeq`, and `_quserLoadSeq` sequence tokens (sharing click generation guards across `RenderComputerAdDetails` and `QueryQUserAsync`) so rapid account/machine clicks never render out-of-order background results or mid-flight credential mutations.
+  - Wrapped `DirectoryEntry`, `SearchResultCollection`, and `SecureString` instances in deterministic `using` blocks, cached shared GDI `Font` objects (`_rtbRegularFont`, `_rtbBoldFont`, `_listBoldFont`), and replaced unmanaged `SendMessage` redraw suspension with managed `RichTextBox.SuspendLayout()` / `ResumeLayout()`.
+
+### UX & Smoothness
+- **Instant Account Filter, Configurable Scan Window & Persisted Dark Mode (Items 15 & 16):**
+  - Added a compact `Filter:` search box (`_txtAccountFilter`, matching name, username, or caller workstation) and `Window:` selector (`24 Hours`, `7 Days`, `30 Days`, `90 Days` defaulting to `7 Days`) in Column 1 with proper Dark Mode `ComboBox` styling.
+  - Persisted Dark Mode preference across `HKCU\Software\AccountLockoutHelper` and `settings.ini`, added live per-DC progress updates (`Scanning Security logs: DC (X/Y DCs)...`), preserved user selection when unlocking an account (`PopulateAccountLists(sam)`), and aligned `lblSessionHelp` copy with actual logoff behavior.
+- **Reliable `QUSER` Session Enumeration, Fast Forensics & Remote Logoff/Reboot Diagnostics:**
+  - Removed the blanket QUSER skip on IPv4 targets in `QueryQUserAsync`, pre-mapped discovered Domain Controller IPs in `_ptrCache` via DNS (`Dns.GetHostAddresses`) so DCs identify cleanly even without PTR reverse lookup zones, and preserved full resolved FQDNs with prioritized multi-target fallback (hostname -> direct `AssociatedIP` / FQDN for Caller Computers; FQDN -> short NetBIOS name / raw IP for Notable IPs, capped at 2 targets with immediate exit upon `Access Denied` to run Event Log recovery right away).
+  - Replaced blocking `StandardOutput.ReadToEnd()` in `TryExecuteQUser` with shared non-blocking asynchronous `OutputDataReceived`/`ErrorDataReceived` stream reading (`ExecuteProcessWithCapture`) capped at a 2.5-second timeout per probe, skipped redundant `qwinsta` / custom-credential retries when RPC times out or when saved credentials match the current Windows identity (`IsSameWindowsUser`), and halted fallback probing immediately once a host responds.
+  - Added automatic `qwinsta.exe` cross-check/fallback when `quser.exe` reaches the host with zero parsed sessions, `Sysnative` WOW64 path resolution (`ResolveSystemToolPath`), local-machine direct query fallback, broadened session row regex (`\S+` state + trailing `$` target cleanup), and a tightly bounded read-only `EventLogSession` fallback (`TryQuerySessionsFromEventLog` on `Microsoft-Windows-TerminalServices-LocalSessionManager/Operational` filtered to current boot, 80-event / 1.5s cap, with automatic `SessionAuthentication.Ntlm` fallback for raw IP/non-domain targets) when `quser`/`qwinsta` return `No User exists` or `Access denied`.
+  - Enabled instant cached Caller Computer & Notable IP preview upon clicking an account (preserving any in-progress computer click while background targeted forensics complete), added `ReverseDirection = true` and a scoped 24-hour `4624` / 7-day lockout XPath filter (capped at 35 records / 3s per DC) in `FetchTargetedForensicEventsList`, lowered PTR lookup wait to 700ms, and displayed merged PTR-resolved client IPs inline on Caller Computer rows (e.g. `VS-HPSCL-LP (10.184.10.101)`).
+  - Upgraded `LogoffUserClick` and `RebootComputerClick` to capture `stdout`/`stderr` via `ExecuteProcessWithCapture` and surface detailed Windows error messages plus clear `runas /netonly` / `AllowRemoteRPC` guidance instead of bare exit codes.
+  - Enabled ListView item hover tooltips (`ShowItemToolTips`) displaying the full per-target attempt trace, surfaced clear `0 active or disconnected sessions` vs RPC/firewall error rows without counting notice rows during reboot checks, and widened Column 1's `Window:` label cell to prevent line wrapping at higher DPI scales.
+
+### MDR/EDR Safety & Verification
+- Preserved 100% pure managed `.NET` execution: zero `DllImport`/P/Invoke declarations, zero legacy CryptoAPI CSP classes, zero raw socket port probes, and zero child shells. Bounded concurrency (max 4 workers) and strict scoped read-only XPath/LDAP queries passed static analysis checks and multi-DC runtime validation with zero EDR/XDR behavioral alerts.
+
+---
+
+## [1.2.3] - 2026-11-23
+
+### Changed
+- **Header Toolbar Button Ordering:**
+  - Reorganized the top-right action toolbar in both the desktop WinForms application and interactive web console into the exact workflow sequence (left to right):
+    - `Version / Update Badge (v1.2.3)` -> `GitHub Octocat Icon` -> `Switch Domain / Auth` -> `Master Passphrase (Passphrase: ON)` -> `Dark Mode` -> `Refresh Forensics (F5)`.
+- **Revamped Master Passphrase & Application Security Dialog (`MasterPassphraseDialog`):**
+  - **Fixed Pre-Filled Passphrase Issue:** Reopening the Master Passphrase dialog no longer pre-populates the current passphrase field; every passphrase prompt opens strictly blank.
+  - **Action-Driven Layout (Zero Upfront Textboxes):** Removed all text input fields from the main Master Passphrase dialog landing screen so no input fields appear until an explicit action button is chosen.
+  - **Streamlined Controls:** Removed the redundant `'X'` close button in favor of a clear `'Close'` button and explicit modal flows.
+  - **Three Focused Action Flows (when Passphrase is ON):**
+    - **`Change Passphrase` (`ChangePassphrasePromptDialog`):** Opens a clean, dedicated prompt for Current Master Passphrase, New Master Passphrase, and confirmation.
+    - **`Remove Passphrase (Keep Creds)` (`RemovePassphraseConfirmDialog`):** Opens a confirmation dialog explaining that the startup password lock will be removed while keeping all saved domain credentials encrypted under Windows User Protection, asks *"Are you sure?"*, and requires entering the current Master Passphrase.
+    - **`Reset App` (`ResetAppConfirmDialog`):** Opens a formal data-erasure notice explaining that proceeding will permanently delete all saved application information, remove the Master Passphrase lock, and erase all saved domain profiles and credentials—accompanied by a capitalized, bold **RED `"ARE YOU SURE?"`** warning prior to **`Yes` / `No`** selection (`DomainProfileManager.ResetAllAppData`).
+  - When Master Passphrase is OFF, presents **`Set Master Passphrase`**, **`Reset App`**, and **`Close`**, while clearly explaining that saved domain passwords remain encrypted via Windows User Protection.
+
+### Removed
+- **Removed `'Set Primary'` Profile Designation:**
+  - Removed the `Set Primary` button, `[Primary]` display tag, `IsPrimary` storage flag, and static primary fallback logic from `DomainProfile`, `DomainCredentialsDialog`, `DomainSetupPromptDialog`, and startup routing (`StartStartupAutoDetectAsync`).
+  - **Why this change was made:** Real-world multi-domain validation confirmed that automatic network domain detection accurately identifies the currently plugged-in domain and loads matching saved credentials (or falls back directly to the local computer's joined domain via `LDAP://<joinedDomain>/RootDSE`). Keeping a static Primary profile added unnecessary UI clutter and had no effect when a valid plugged-in domain matched saved profiles.
+
+### Security Architecture & Enterprise MDR/EDR Verification
+- **Credential Protection Without vs. With Master Passphrase:**
+  - **Without Master Passphrase (Default):** Saved domain passwords are never stored in plaintext. Every credential vault (`profile_creds.dat`) is sealed using standard Windows `ProtectedData.Protect(..., DataProtectionScope.CurrentUser)` (DPAPI bound to the active Windows user profile) combined with a profile-specific SHA-256 scope tag.
+  - **With Master Passphrase Enabled:** Enabling the optional Master Passphrase adds both a startup unlock gate (maximum 2 attempts before application exit) and an additional `Rfc2898DeriveBytes` (PBKDF2, 10,000 iterations, 16-byte random salt) derived key layered directly into `ProtectedData` entropy.
+- **Why Cryptographic & Network APIs Were Modernized (Zero MDR/EDR False Positives):**
+  - Replaced legacy CryptoAPI CSP classes (`RSACryptoServiceProvider`, `AesCryptoServiceProvider`, `CspParameters`, `RNGCryptoServiceProvider`, `HMACSHA256`) and unmanaged P/Invoke (`DllImport`) calls with pure managed `.NET` `ProtectedData`, `Rfc2898DeriveBytes`, and `SHA256`.
+  - Replaced raw socket port-probing (`TcpClient`), child DNS lookup processes (`nslookup.exe`), and `HKLM` TCP/IP registry reads with native managed Active Directory DC Locator APIs (`DirectoryContext` + `DomainController.FindOne` / `GetDomainController`), `NetworkInterface.GetAllNetworkInterfaces()`, `IPGlobalProperties`, and managed `Dns.GetHostAddresses` + single ICMP `Ping`.
+  - Replaced detached `.cmd` self-update scripts and startup executable deletion patterns with in-app staging under `%LOCALAPPDATA%\AccountLockoutHelper\Updates`.
+- **How MDR/EDR Compliance Was Verified in Testing:**
+  - Conducted static source audits across `Program-Code.cs` confirming zero banned P/Invoke declarations, zero unmanaged CSP cryptographic engines, zero raw port scanners, and zero anomalous child-shell spawners, alongside full C# 5 / `.NET Framework 4.x` (`csc.exe`) build verification.
+  - Executed end-to-end runtime validation across enterprise MDR/EDR-monitored domain-joined workstations and non-domain endpoints covering startup domain detection, profile auto-connection with saved credentials, Master Passphrase enable/change/remove/reset flows, scoped 7-day Event 4740/4771/4625 lookups, and GitHub release checks—confirming clean execution with zero sensor triggers or quarantines.
+
+---
+
+## [1.2.2] - 2026-11-20
+
+### Added
+- **Multi-Domain Profiles, Protected Credential Storage & Primary Fallback (`Switch Domain / Auth`):**
+  - Added full multi-domain profile management (`+ New`, `Rename`, `Set Primary`, `Delete`) persisted to `%LOCALAPPDATA%\AccountLockoutHelper\Profiles.json`.
+  - Added **"Save & protect password for this profile (Windows User Protection)"** credential persistence sealed using native managed `.NET` `ProtectedData` (`DataProtectionScope.CurrentUser`).
+- **Global Master Passphrase Lock:**
+  - Added a top-right **"Master Passphrase"** / **"Passphrase: ON"** header button and `MasterPassphraseDialog`.
+  - When enabled, protects saved profile credentials with `Rfc2898DeriveBytes` (PBKDF2) key derivation bound into Windows `ProtectedData` scope tags, enforces a startup unlock gate (`StartupMasterPassphraseGateDialog`, max 2 attempts), and provides **Change Passphrase**, **Remove (Keep Creds)**, and **Reset All Saved** recovery.
+- **Startup Network Domain Detection & Automatic Credential Routing:**
+  - Automatically inspects what Active Directory domain the machine is currently plugged into (via live NIC DNS suffixes, `IPGlobalProperties`, native `.NET` `DomainController.FindOne` / `GetDomainController`, and managed DNS + ICMP Ping checks) on launch, including single-label NetBIOS domain profile matching.
+  - When the plugged-in domain matches a saved profile with stored credentials, automatically unlocks and connects with those credentials.
+  - When the plugged-in domain matches the computer's joined domain (and no custom credentials override it), automatically connects using the local computer's integrated Windows credentials with zero prompts.
+  - When auto-detection cannot positively identify a domain, falls back in order: **Primary profile -> local joined Windows credentials -> setup prompt (`DomainSetupPromptDialog`)**.
+  - Enforces a **Credential Safety Guard** across pre-flight RootDSE binds, LDAP queries, and DC Event Log sessions: any bad-credential rejection immediately clears the saved password to prevent AD account lockouts.
+- **Octocat Vector GitHub Button & Startup Update Status Badge:**
+  - Replaced `"GitHub"` text button with a crisp GDI+ vector GitHub Octocat icon button.
+  - Updated the header updater button to display installed version (`v1.2.2` in cyan) when current and run a deferred lightweight GitHub check after launch, flipping to amber **"Update Available"** when a newer release is detected.
+  - Stages in-app updates under `%LOCALAPPDATA%\AccountLockoutHelper\Updates` and swaps cleanly without spawning auxiliary `.cmd` scripts.
+- **Endpoint Security & Static Analysis Hardening:**
+  - Replaced custom unmanaged/asymmetric cryptographic engines, machine registry probes, external DNS helper subprocesses, startup executable cleanup, and temporary batch-script updaters with standard managed `.NET` `ProtectedData`, native `DomainController.FindOne`, and non-impersonating assembly metadata.
+
+---
+
 ## [1.2.1] - 2026-11-12
 
 ### Changed
