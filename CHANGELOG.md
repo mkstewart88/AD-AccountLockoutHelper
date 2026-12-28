@@ -7,23 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.3.0] - 2026-12-08
+## [1.3.0] - 2026-12-23
 
 ### Split Architecture: Two Purpose-Built Editions
 - **Edition 1 — Domain-Joined Zero-EDR Edition (`Program-Code.cs` -> `Build-Executable.cmd` -> `AccountLockoutHelper.exe`):**
-  - Engineered exclusively for **domain-joined Windows workstations and servers** using native **Integrated Windows Authentication** with zero credential prompts or stored secrets.
-  - Strictly **zero EDR / MDR behavioral triggers**: removed all DPAPI (`ProtectedData`), PBKDF2/`Rfc2898DeriveBytes`, `SHA256`, `SecureString`, `System.Security.dll`, `psi.UserName`/`psi.Password`, unmanaged `DllImport` P/Invoke calls, `NetworkInterface`/`IPGlobalProperties` probes, `TcpClient` socket scans, and profile/passphrase dialogs.
-  - Streamlined 4-button top-right header toolbar: `[v1.3.0 / Update Available]` -> `[GitHub Octocat]` -> `[Dark Mode]` -> `[Refresh Forensics (F5)]`.
-  - All core forensic capabilities work natively: multi-DC Event 4740/4771/4625/4776/4767/4724/4624 queries, Caller Computers & Notable Client IPs, AD Computer Inspection, `quser.exe` / `qwinsta.exe` / TerminalServices LSM Event Log session enumeration, remote logoff (`logoff.exe`), workstation reboot (`shutdown.exe`), account unlock, and password reset.
+  - Strictly for **domain-joined** Windows workstations and servers using **Integrated Windows Authentication** only — zero multi-domain profiles, zero saved domain/username settings, zero `Switch Domain / Auth` button or `DomainCredentialsDialog`, zero `SecureString`, and zero `runas /netonly` workflows.
+  - Strictly **zero P/Invoke (`DllImport`), zero DPAPI (`ProtectedData`), zero PBKDF2 (`Rfc2898DeriveBytes`), zero `System.Security.dll`, and zero on-host `csc.exe` self-compilation** to minimize SentinelOne / MDR / EDR alerts.
+  - Embeds `app.manifest` (`asInvoker`, version `1.3.0.0`, Windows 10/11 / Server 2016–2025 compatibility) via `/win32manifest:"%~dp0app.manifest"`.
+  - Streamlined 4-button header toolbar: `[v1.3.0 / Update Available]` -> `[GitHub Octocat]` -> `[Dark Mode]` -> `[Refresh Forensics (F5)]`.
+  - Persists only UI preferences (`DarkMode` and `LastGitHubRepo`) in `HKCU\Software\AccountLockoutHelper` (with `settings.ini` fallback).
+  - Includes full v1.2.4/v1.3.0 upgrades: 7-day default lookback window (`24h` / `7d` / `30d` / `90d`), bounded 4-thread parallel DC scans, `ReadEvent` timeouts, account search filter, persisted Dark Mode, LDAP `Secure | Signing | Sealing` with `ReferralChasingOption.None`, 25-account batched historical LDAP queries, single-pass XML event parsing, bounded-timeout DNS/PTR cache with DC IP pre-mapping, column-aware `quser`/`qwinsta` parsing, read-only TerminalServices LSM Event Log fallback, live session re-verification before logoff, safe `No` confirmation defaults, double-reset guard in `ResetPasswordForAccount`, `DomainPolicyInfo`, `badpasswordtime`, `SafeBeginInvoke`, fail-closed `FormatXPathLiteral`, and stale update file cleanup.
 - **Edition 2 — Multi-Domain & Credential-Vault Edition (`Program-Code-MultiDomain.cs` -> `Build-MultiDomain.cmd` -> `AccountLockoutHelper-MultiDomain.exe`):**
-  - Built for **non-domain-joined workstations, support laptops, jump boxes, and multi-domain/multi-forest administrators**.
-  - Upgrades remote tool execution (`quser.exe`, `qwinsta.exe`, `logoff.exe`, `shutdown.exe`) on non-domain hosts using Win32 `CreateProcessWithLogonW` (`LOGON_NETCREDENTIALS_ONLY` / `/netonly` equivalent) and native SMB `IPC$` session setup via `WNetAddConnection2W` before Event Log and remote RPC calls.
-  - Preserves Multi-Domain Profiles (`Switch Domain / Auth`), Windows `ProtectedData` credential vaults, optional 100,000-iteration PBKDF2 `Master Passphrase` lock, startup network domain auto-detection, and the 1-Strike Credential Safety Guard.
-  - *Tradeoff Note:* Because this edition invokes Win32 `advapi32.dll` (`CreateProcessWithLogonW`) and `mpr.dll` (`WNetAddConnection2W`) plus credential vault/KDF APIs to bridge non-domain authentication, strict enterprise EDR sensors may flag those APIs. Use the **Domain-Joined Zero-EDR Edition** on domain-joined monitored endpoints.
+  - Built for **non-domain-joined workstations, support laptops, jump boxes, and multi-domain/multi-forest administrators** who need saved encrypted domain profiles.
+  - Uses Windows `ProtectedData` credential vaults, optional 100,000-iteration PBKDF2 `Master Passphrase` lock, startup network domain auto-detection, the 1-Strike Credential Safety Guard, and `mpr.dll` (`WNetAddConnection2W` / `WNetCancelConnection2W`) for authenticated `IPC$` connections. (`CreateProcessWithLogonW` and pipe P/Invokes were removed to reduce EDR static detection.)
+  - *Tradeoff Note:* Because this edition uses `mpr.dll` network-share P/Invoke plus `ProtectedData`/PBKDF2 credential vaults, strict enterprise EDR sensors may flag it. Use Edition 1 on monitored endpoints.
 
 ### Changed (Both Editions)
-- **7-Day Default Lookback Window:** Changed default Security Log scan lookback window (`_scanWindowDays`) from `90` days to **`7 Days`** (`24 Hours`, `7 Days` default, `30 Days`, `90 Days`) for faster multi-DC log collection out of the box.
-- **Edition-Aware GitHub Self-Updater:** `AccountLockoutHelper.exe` pulls standard release `.exe` / `Program-Code.cs` updates (filtering out `*MultiDomain*.exe` assets), while `AccountLockoutHelper-MultiDomain.exe` pulls `*MultiDomain*.exe` assets or compiles `Program-Code-MultiDomain.cs`.
+- **7-Day Default Lookback Window:** Default Security Log scan lookback window (`_scanWindowDays`) is `7 Days` (`24 Hours`, `7 Days`, `30 Days`, `90 Days`) for faster multi-DC log collection out of the box.
+- **Edition-Aware GitHub Updater:** `AccountLockoutHelper.exe` filters out `*MultiDomain*.exe` assets and only auto-installs SHA-256 verified release `.exe` binaries via atomic rename swap (falling back to opening the release page; no on-host `csc.exe` compilation). `AccountLockoutHelper-MultiDomain.exe` tracks `*MultiDomain*.exe` assets.
+- **Aligned Version Metadata:** Synchronized `VERSION`, `app.manifest`, `Program-Code.cs`, and `Program-Code-MultiDomain.cs` to `1.3.0`.
 
 ---
 

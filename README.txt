@@ -7,21 +7,23 @@ This project provides TWO standalone native Windows desktop editions so you
 can match your workstation environment and enterprise EDR/MDR posture:
 
 1. AccountLockoutHelper.exe (Domain-Joined Zero-EDR Edition)
-   - Source: Program-Code.cs | Builder: Build-Executable.cmd
-   - For domain-joined Windows PCs using Integrated Windows Authentication only.
-   - Zero credential storage, zero DPAPI/PBKDF2/AES crypto, zero P/Invoke
-     (DllImport), zero System.Security.dll, and zero network interface probes.
-   - Header actions: [v1.3.0] -> [GitHub Octocat] -> [Dark Mode] -> [Refresh (F5)]
+   - Source: Program-Code.cs + app.manifest | Builder: Build-Executable.cmd
+   - Strictly for domain-joined Windows PCs and servers using Integrated
+     Windows Authentication only (no multi-domain profiles, no Switch Domain
+     button, no DomainCredentialsDialog, no SecureString, no saved creds).
+   - Zero P/Invoke (DllImport), zero DPAPI/PBKDF2 vaults, zero System.Security.dll,
+     and zero on-host csc.exe self-updater.
+   - Header actions: [v1.3.0] -> [GitHub] -> [Dark Mode] -> [Refresh (F5)]
 
 2. AccountLockoutHelper-MultiDomain.exe (Multi-Domain & Credential-Vault Edition)
    - Source: Program-Code-MultiDomain.cs | Builder: Build-MultiDomain.cmd
    - For non-domain-joined workstations, support laptops, jump boxes, or
-     multi-forest administration requiring saved credentials.
-   - Uses Windows ProtectedData vaults, optional PBKDF2 Master Passphrase,
-     CreateProcessWithLogonW (netonly), and WNetAddConnection2W (IPC$) so all
-     AD, Event Log, QUSER, logoff, and reboot features work from non-domain PCs.
-   - NOTE: Win32 credential/logon APIs in the Multi-Domain Edition may trigger
-     strict EDR sensors. Use Edition 1 on monitored domain-joined machines.
+     multi-forest administration requiring saved encrypted profiles.
+   - Uses Windows ProtectedData vaults, optional PBKDF2 Master Passphrase, and
+     mpr.dll WNetAddConnection2W/WNetCancelConnection2W (IPC$).
+     (CreateProcessWithLogonW was removed.)
+   - NOTE: Win32 network/vault APIs in the Multi-Domain Edition may trigger
+     strict EDR sensors. Use Edition 1 on monitored endpoints.
 
 ================================================================================
 HOW TO BUILD & RUN
@@ -47,7 +49,7 @@ STEP 2: RUN THE COMPILED EXECUTABLE
 MANUAL C# COMPILATION
 -----------------------------------------------------------------------
 Domain-Joined Zero-EDR Edition:
-  %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
+  %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /win32manifest:app.manifest /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
 
 Multi-Domain Edition:
   %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper-MultiDomain.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll /r:System.Security.dll Program-Code-MultiDomain.cs
@@ -73,6 +75,7 @@ WHAT EACH FILE IS FOR:
 ================================================================================
 - Build-Executable.cmd           --> Compiles Domain-Joined Zero-EDR Edition
 - Program-Code.cs                --> Source for Domain-Joined Zero-EDR Edition
+- app.manifest                   --> Windows manifest (asInvoker, v1.3.0.0)
 - Build-MultiDomain.cmd          --> Compiles Multi-Domain Edition
 - Program-Code-MultiDomain.cs    --> Source for Multi-Domain Edition
 - README.md / README.txt         --> Full documentation
@@ -82,17 +85,17 @@ WHAT EACH FILE IS FOR:
 ================================================================================
 SECURITY & EDR COMPLIANCE:
 ================================================================================
-AccountLockoutHelper.exe (Domain-Joined Zero-EDR Edition) uses strictly standard
-managed .NET Directory/Eventing APIs with your existing Windows session:
+AccountLockoutHelper.exe (Domain-Joined Zero-EDR Edition) uses strictly managed
+.NET Directory/Eventing APIs with Integrated Windows Authentication only:
   * System.DirectoryServices / System.DirectoryServices.AccountManagement
   * System.Diagnostics.Eventing.Reader (scoped XPath queries)
   * System.Net.NetworkInformation.Ping & System.Net.Dns
   * quser.exe / qwinsta.exe / logoff.exe / shutdown.exe
-Zero P/Invoke, zero crypto/DPAPI vaults, zero port scanning, zero extra DLLs.
+Zero P/Invoke, zero SecureString/saved creds, zero crypto/DPAPI vaults, zero csc.exe updater.
 
 AccountLockoutHelper-MultiDomain.exe adds ProtectedData, Rfc2898DeriveBytes,
-CreateProcessWithLogonW, and WNetAddConnection2W specifically to support
-non-domain workstations and saved multi-domain profiles.
+and mpr.dll WNetAddConnection2W/WNetCancelConnection2W for saved multi-domain
+profiles and IPC$ authentication. (CreateProcessWithLogonW was removed.)
 
 ================================================================================
 DISCLAIMER & LIMITATION OF LIABILITY:

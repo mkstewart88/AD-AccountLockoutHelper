@@ -16,6 +16,9 @@ AccountLockoutHelper-MultiDomain.exe
 *.suo
 *.user
 *.userprefs
+*.old
+*.update.tmp
+settings.ini
 bin/
 obj/
 # Web & Build Environment Harness (Exclude from GitHub repository)

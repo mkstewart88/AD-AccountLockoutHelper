@@ -4,18 +4,18 @@ DOMAIN LOCKOUT HELPER (v1.3.0) - QUICK START
 
 WHICH EDITION SHOULD I USE?
 ----------------------------------------------------------------------
-1. DOMAIN-JOINED ZERO-EDR EDITION (Recommended for Domain PCs)
-   * Files: Program-Code.cs + Build-Executable.cmd -> AccountLockoutHelper.exe
-   * Uses Integrated Windows Authentication only (zero prompts/passwords).
-   * Zero P/Invoke, zero DPAPI/PBKDF2 crypto, zero credential vaults,
-     and zero System.Security.dll — built to stay clean under strict EDR.
+1. DOMAIN-JOINED ZERO-EDR EDITION (Recommended Default)
+   * Files: Program-Code.cs + app.manifest + Build-Executable.cmd -> AccountLockoutHelper.exe
+   * Strictly for domain-joined PCs/servers using Integrated Windows Auth only
+     (no multi-domain profiles, no Switch Domain button, no saved credentials).
+   * Zero P/Invoke, zero SecureString, zero DPAPI/PBKDF2 vaults, zero
+     System.Security.dll, and zero on-host csc.exe updater.
 
-2. MULTI-DOMAIN & CREDENTIAL-VAULT EDITION (Non-Domain / Jump Boxes)
+2. MULTI-DOMAIN & CREDENTIAL-VAULT EDITION (Saved Multi-Domain Profiles)
    * Files: Program-Code-MultiDomain.cs + Build-MultiDomain.cmd -> AccountLockoutHelper-MultiDomain.exe
-   * Supports non-domain-joined laptops and multiple domains via
-     "Switch Domain / Auth", Windows ProtectedData vaults, optional
-     PBKDF2 Master Passphrase, CreateProcessWithLogonW, and WNetAddConnection2W.
-   * Note: Win32 credential/logon APIs may trigger strict EDR heuristics.
+   * Adds saved Windows ProtectedData vaults, optional PBKDF2 Master Passphrase,
+     and mpr.dll WNetAddConnection2W (IPC$). (CreateProcessWithLogonW removed.)
+   * Note: Win32 network/vault APIs may trigger strict EDR heuristics.
 
 ----------------------------------------------------------------------
 HOW TO BUILD & RUN:
@@ -30,8 +30,8 @@ STEP 2: RUN OR DISTRIBUTE
      Windows Server 2016-2025).
    * Default scan window is 7 Days (switchable between 24h / 7d / 30d / 90d).
    * Header Actions:
-     - Zero-EDR Edition: [v1.3.0] | [GitHub] | [Dark Mode] | [Refresh (F5)]
-     - Multi-Domain Edition adds: [Switch Domain / Auth] & [Master Passphrase]
+     - Domain-Joined Edition: [v1.3.0] | [GitHub] | [Dark Mode] | [Refresh (F5)]
+     - Multi-Domain Edition adds: [Switch Domain / Auth], [Master Passphrase] & saved profiles
 
 ----------------------------------------------------------------------
 FORENSIC CAPABILITIES (BOTH EDITIONS):

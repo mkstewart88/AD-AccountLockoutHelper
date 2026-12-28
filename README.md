@@ -24,8 +24,8 @@ Choose the edition that matches how and where you administer Active Directory:
 
 | Edition | Executable / Source / Build Script | Best For | Remote Auth & EDR Profile |
 | :--- | :--- | :--- | :--- |
-| **Domain-Joined Zero-EDR Edition** | `AccountLockoutHelper.exe`<br>`Program-Code.cs` + `Build-Executable.cmd` | **Domain-joined Windows PCs & servers** | Uses **Integrated Windows Auth only**. Zero DPAPI/PBKDF2 crypto, zero credential vaults, zero P/Invoke (`DllImport`), zero `System.Security.dll`. Cleanest possible profile for strict SentinelOne / CrowdStrike / Defender MDR/EDR policies. |
-| **Multi-Domain & Credential-Vault Edition** | `AccountLockoutHelper-MultiDomain.exe`<br>`Program-Code-MultiDomain.cs` + `Build-MultiDomain.cmd` | **Non-domain-joined laptops, jump boxes, MSPs & multi-forest admins** | Saves encrypted per-domain profiles (`ProtectedData` + optional PBKDF2 Master Passphrase) and uses Win32 `CreateProcessWithLogonW` (`netonly`) + `WNetAddConnection2W` (`IPC$`) so QUSER, Event Logs, logoff, and reboot all work from non-domain machines. *Note: strict EDR sensors may flag Win32 logon/network credential APIs.* |
+| **Domain-Joined Zero-EDR Edition** | `AccountLockoutHelper.exe`<br>`Program-Code.cs` + `app.manifest` + `Build-Executable.cmd` | **Domain-joined PCs & servers** (recommended default) | Strictly **Integrated Windows Authentication** only—zero multi-domain profiles, zero `Switch Domain / Auth` or `DomainCredentialsDialog`, zero `SecureString`, zero saved domain/username, zero P/Invoke (`DllImport`), zero DPAPI/PBKDF2 crypto, zero `System.Security.dll`, and zero `csc.exe` self-updater. |
+| **Multi-Domain & Credential-Vault Edition** | `AccountLockoutHelper-MultiDomain.exe`<br>`Program-Code-MultiDomain.cs` + `Build-MultiDomain.cmd` | **Non-domain-joined laptops, jump boxes, MSPs & multi-forest admins** | Saves encrypted per-domain profiles (`ProtectedData` + optional 100k PBKDF2 Master Passphrase) and uses `mpr.dll` (`WNetAddConnection2W`/`WNetCancelConnection2W`) for authenticated `IPC$` connections. (`CreateProcessWithLogonW` was removed.) *Note: strict EDR sensors may flag Win32 network/vault APIs.* |
 
 ---
 
@@ -71,7 +71,7 @@ Choose the edition that matches how and where you administer Active Directory:
 
 - **Multi-Domain Profiles, Protected Credential Storage & Non-Domain Remote Execution (Multi-Domain Edition):**
   - *Available in `AccountLockoutHelper-MultiDomain.exe`:* Enables administrators on **non-domain-joined laptops** or across multiple Active Directory forests to save and switch named domain profiles via **"Switch Domain / Auth"** (`+ New`, `Rename`, `Delete`).
-  - **Non-Domain Remote Tool Bridging:** Invokes `quser.exe`, `qwinsta.exe`, `logoff.exe`, and `shutdown.exe` under explicit domain credentials via `CreateProcessWithLogonW` (`LOGON_NETCREDENTIALS_ONLY`) and establishes authenticated `IPC$` connections via `WNetAddConnection2W` so session lookup, remote logoff, reboot, and DC Event Log queries work from non-domain machines.
+  - **Non-Domain Remote Session Auth:** Establishes authenticated `IPC$` connections via `WNetAddConnection2W`/`WNetCancelConnection2W` (`mpr.dll`) before Event Log queries (`CreateProcessWithLogonW` was removed to reduce EDR static detections).
   - **Startup Network Domain Routing:** Automatically detects the current domain via NIC DNS suffixes, `IPGlobalProperties`, and `DomainController.FindOne`, loading matching saved credentials or prompting to save a profile (`DomainSetupPromptDialog`).
   - **Encryption Without & With Master Passphrase:** Saved domain passwords are encrypted on disk with Windows `ProtectedData` (`DataProtectionScope.CurrentUser`), and enabling **Master Passphrase** adds a startup launch lock (max 2 attempts) plus a **100,000-iteration PBKDF2 (`Rfc2898DeriveBytes`)** key layer, wiping volatile secrets on exit.
   - **1-Strike Credential Safety Guard:** Any AD authentication rejection (`Logon Failure` / `0x8007052E`) immediately clears the affected profile's saved password before retrying, preventing accidental domain account lockouts.
@@ -79,16 +79,16 @@ Choose the edition that matches how and where you administer Active Directory:
 - **Header Toolbar Workflow, GitHub Octocat & Live Update Badge (v1.3.0):**
   - **Domain-Joined Zero-EDR Edition Toolbar (Left to Right):** `Version / Update Badge (v1.3.0)` -> `GitHub Octocat Icon` -> `Dark Mode` -> `Refresh Forensics (F5)`.
   - **Multi-Domain Edition Toolbar (Left to Right):** `Version / Update Badge (v1.3.0)` -> `GitHub Octocat Icon` -> `Switch Domain / Auth` -> `Master Passphrase (Passphrase: ON/OFF)` -> `Dark Mode` -> `Refresh Forensics (F5)`.
-  - **Hardened GitHub Self-Updater:** Performs a deferred lightweight GitHub check after launch (displaying `v1.3.0` in cyan when current or `"Update Available"` in amber when newer), verifies HTTPS GitHub URLs and edition-matching `.exe` (`MZ` PE header) or `.cs` payloads before compiling via `csc.exe`, opens a scrollable changelog popup, and cleans up superseded `*_prev.exe` artifacts on startup.
+  - **Hardened GitHub Updater:** Performs a deferred lightweight GitHub check after launch (displaying `v1.3.0` in cyan when current or `"Update Available"` in amber when newer), verifies HTTPS GitHub URLs and edition-matching `.exe` assets (`MZ` PE header + SHA-256 checksum via atomic rename swap, or browser fallback when no checksummed release asset is published), opens a scrollable changelog popup, and cleans up stale `.old`/`.update.tmp` artifacts on startup.
 
 - **Performance, Filtering, Scan Window & Concurrency Architecture:**
   - **Account Filter & Configurable Lookback Window:** Includes an instant account/host filter box (`Filter:`) and selectable scan window (`24 Hours`, `7 Days` default, `30 Days`, `90 Days`) directly above the account lists while preserving user selection across account unlocks.
   - **Bounded Parallel Forensics & Batch LDAP Lookups:** Scans multiple Domain Controllers and resolves PTR hostnames via bounded 4-thread parallel workers with per-DC progress reporting, single-pass XML event parsing, 25-account chunked historical LDAP queries, and monotonic sequence guards so rapid user/machine clicks never render stale results.
-  - **Managed Resource & Input Hardening:** Applies RFC 4515 LDAP filter escaping, strict XPath escaping, validated `quser.exe` / `qwinsta.exe` / `logoff.exe` / `shutdown.exe` arguments, deterministic `IDisposable` disposal across directory/handle objects, and persistent Dark Mode across Registry and `settings.ini`.
+  - **Managed Resource & Input Hardening:** Applies RFC 4515 LDAP filter escaping, fail-closed XPath literal formatting, LDAP `Secure | Signing | Sealing` with `ReferralChasingOption.None`, live session re-verification before `logoff.exe`, safe `No` defaults on destructive dialogs, validated `quser.exe` / `qwinsta.exe` / `logoff.exe` / `shutdown.exe` arguments, deterministic `IDisposable` disposal across directory/handle objects, and persistent Dark Mode across Registry and `settings.ini`.
 
 - **Enterprise MDR/EDR Safe Engineering & Testing Verification:**
-  - **Domain-Joined Zero-EDR Edition (`Program-Code.cs`):** Pure managed `.NET` execution with Integrated Windows Authentication only—zero `DllImport`/P/Invoke, zero DPAPI/PBKDF2/SHA256/AES crypto, zero `SecureString`, zero `psi.UserName`/`psi.Password`, zero `NetworkInterface`/`IPGlobalProperties` enumeration, zero `TcpClient` socket scans, zero `System.Security.dll`, and zero auxiliary `.cmd` update scripts.
-  - **Multi-Domain Edition (`Program-Code-MultiDomain.cs`):** Retains bounded 4-thread parallel DC scans and read-only XPath/LDAP queries while explicitly enabling `CreateProcessWithLogonW`, `WNetAddConnection2W`, and `ProtectedData`/PBKDF2 credential vaults for non-domain-joined execution.
+  - **Domain-Joined Zero-EDR Edition (`Program-Code.cs`):** Pure managed `.NET` execution using Integrated Windows Authentication only—zero `Switch Domain / Auth`, zero `DomainCredentialsDialog`, zero `SecureString`, zero saved credentials/profiles, zero `DllImport`/P/Invoke, zero DPAPI/PBKDF2 crypto vaults, zero `System.Security.dll`, and zero on-host `csc.exe` compilation. Only `DarkMode` and `LastGitHubRepo` UI settings are stored.
+  - **Multi-Domain Edition (`Program-Code-MultiDomain.cs`):** Retains bounded 4-thread parallel DC scans and read-only XPath/LDAP queries while enabling `WNetAddConnection2W`/`WNetCancelConnection2W` and `ProtectedData`/PBKDF2 credential vaults for saved multi-domain profiles.
 
 - **Strict Active vs. Historical Separation:**
   - **Currently Locked Out:** Evaluates Active Directory Service Interfaces (`IsAccountLocked`) and domain lockout duration policies to display *only* users who are actively locked out right now.
@@ -132,10 +132,11 @@ Choose the edition that matches how and where you administer Active Directory:
 ### Distribution Files
 | File | Description |
 | :--- | :--- |
-| **`Build-Executable.cmd`** | Compiles `Program-Code.cs` into `AccountLockoutHelper.exe` (**Domain-Joined Zero-EDR Edition**) using built-in `csc.exe`. |
-| **`Program-Code.cs`** | Pure C# source for the Domain-Joined Zero-EDR Edition (Integrated Windows Auth only). |
+| **`Build-Executable.cmd`** | Compiles `Program-Code.cs` (with `app.manifest`) into `AccountLockoutHelper.exe` (**Domain-Joined Zero-EDR Edition**) using built-in `csc.exe`. |
+| **`Program-Code.cs`** | Pure C# source for the Domain-Joined Zero-EDR Edition (Integrated Windows Auth only; no multi-domain or saved credential code). |
+| **`app.manifest`** | Application manifest (`asInvoker`, `1.3.0.0`, Windows 10/11 / Server 2016–2025 compatibility). |
 | **`Build-MultiDomain.cmd`** | Compiles `Program-Code-MultiDomain.cs` into `AccountLockoutHelper-MultiDomain.exe` (**Multi-Domain & Credential-Vault Edition**). |
-| **`Program-Code-MultiDomain.cs`** | C# source for the Multi-Domain Edition (Profiles, DPAPI/PBKDF2 vaults, `CreateProcessWithLogonW`, `WNetAddConnection2W`). |
+| **`Program-Code-MultiDomain.cs`** | C# source for the Multi-Domain Edition (Saved Profiles, DPAPI/PBKDF2 vaults, `WNetAddConnection2W`). |
 
 ---
 
@@ -154,7 +155,7 @@ Choose the edition that matches how and where you administer Active Directory:
 If you prefer to compile manually from Command Prompt or PowerShell:
 ```cmd
 :: Domain-Joined Zero-EDR Edition (no System.Security.dll needed)
-%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
+%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /win32manifest:app.manifest /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
 
 :: Multi-Domain Edition
 %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper-MultiDomain.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll /r:System.Security.dll Program-Code-MultiDomain.cs
