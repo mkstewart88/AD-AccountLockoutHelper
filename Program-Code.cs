@@ -629,35 +629,45 @@ namespace DomainLockoutHelper
             _btnResetPassword.Click += ResetPasswordClick;
             col1Layout.Controls.Add(_btnResetPassword, 0, 5);
 
-            // 6. Action buttons (Copy Account, Copy Ticket, Refresh)
-            FlowLayoutPanel accBtnLayout = new FlowLayoutPanel();
+            // 6. Action buttons (Copy Details, Copy Ticket, Refresh Data)
+            TableLayoutPanel accBtnLayout = new TableLayoutPanel();
             accBtnLayout.Dock = DockStyle.Fill;
-            accBtnLayout.FlowDirection = FlowDirection.LeftToRight;
-            accBtnLayout.WrapContents = false;
+            accBtnLayout.ColumnCount = 3;
+            accBtnLayout.RowCount = 1;
+            accBtnLayout.Margin = new Padding(0);
+            accBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34F));
+            accBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30F));
+            accBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36F));
+            accBtnLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
             _btnCopyAccount = new Button();
-            _btnCopyAccount.Text = "Copy Account Details";
-            _btnCopyAccount.Size = new Size(150, 34);
+            _btnCopyAccount.Text = "Copy Details";
+            _btnCopyAccount.Dock = DockStyle.Fill;
+            _btnCopyAccount.Margin = new Padding(0, 3, 4, 3);
             _btnCopyAccount.BackColor = Color.FromArgb(248, 250, 252);
             _btnCopyAccount.FlatStyle = FlatStyle.Flat;
             _btnCopyAccount.FlatAppearance.BorderColor = Color.FromArgb(220, 227, 236);
             _btnCopyAccount.Font = new Font("Segoe UI", 8.5F);
             _btnCopyAccount.Cursor = Cursors.Hand;
             _btnCopyAccount.Click += (s, e) => CopyToClipboard(_rtbAccountDetails.Text, "Account details copied to clipboard.");
+            _toolTip.SetToolTip(_btnCopyAccount, "Copy account details and forensic summary to clipboard.");
 
             _btnCopyTicket = new Button();
-            _btnCopyTicket.Text = "Copy Full Ticket";
-            _btnCopyTicket.Size = new Size(130, 34);
+            _btnCopyTicket.Text = "Copy Ticket";
+            _btnCopyTicket.Dock = DockStyle.Fill;
+            _btnCopyTicket.Margin = new Padding(2, 3, 2, 3);
             _btnCopyTicket.BackColor = Color.FromArgb(248, 250, 252);
             _btnCopyTicket.FlatStyle = FlatStyle.Flat;
             _btnCopyTicket.FlatAppearance.BorderColor = Color.FromArgb(220, 227, 236);
             _btnCopyTicket.Font = new Font("Segoe UI", 8.5F);
             _btnCopyTicket.Cursor = Cursors.Hand;
             _btnCopyTicket.Click += (s, e) => CopyFullTicket();
+            _toolTip.SetToolTip(_btnCopyTicket, "Copy full combined ticket report (account, computer, and sessions) to clipboard.");
 
             _btnRefreshLockouts = new Button();
-            _btnRefreshLockouts.Text = "Refresh Forensic Data";
-            _btnRefreshLockouts.Size = new Size(160, 34);
+            _btnRefreshLockouts.Text = "Refresh Data";
+            _btnRefreshLockouts.Dock = DockStyle.Fill;
+            _btnRefreshLockouts.Margin = new Padding(4, 3, 0, 3);
             _btnRefreshLockouts.BackColor = Color.FromArgb(37, 99, 235);
             _btnRefreshLockouts.ForeColor = Color.White;
             _btnRefreshLockouts.FlatStyle = FlatStyle.Flat;
@@ -667,9 +677,9 @@ namespace DomainLockoutHelper
             _btnRefreshLockouts.Click += (s, e) => StartRefreshAsync();
             _toolTip.SetToolTip(_btnRefreshLockouts, "Queries Active Directory for currently locked accounts and scans Domain Controller Security logs for Event 4740 forensic records.");
 
-            accBtnLayout.Controls.Add(_btnCopyAccount);
-            accBtnLayout.Controls.Add(_btnCopyTicket);
-            accBtnLayout.Controls.Add(_btnRefreshLockouts);
+            accBtnLayout.Controls.Add(_btnCopyAccount, 0, 0);
+            accBtnLayout.Controls.Add(_btnCopyTicket, 1, 0);
+            accBtnLayout.Controls.Add(_btnRefreshLockouts, 2, 0);
             col1Layout.Controls.Add(accBtnLayout, 0, 6);
 
             grpAccounts.Controls.Add(col1Layout);
@@ -726,14 +736,19 @@ namespace DomainLockoutHelper
             col2Layout.Controls.Add(grpCompDetails, 0, 1);
 
             // 3. Computer Action buttons
-            FlowLayoutPanel compBtnLayout = new FlowLayoutPanel();
+            TableLayoutPanel compBtnLayout = new TableLayoutPanel();
             compBtnLayout.Dock = DockStyle.Fill;
-            compBtnLayout.FlowDirection = FlowDirection.LeftToRight;
-            compBtnLayout.WrapContents = false;
+            compBtnLayout.ColumnCount = 2;
+            compBtnLayout.RowCount = 1;
+            compBtnLayout.Margin = new Padding(0);
+            compBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            compBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            compBtnLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
             _btnRefreshComputer = new Button();
             _btnRefreshComputer.Text = "Refresh Computer";
-            _btnRefreshComputer.Size = new Size(150, 34);
+            _btnRefreshComputer.Dock = DockStyle.Fill;
+            _btnRefreshComputer.Margin = new Padding(0, 3, 4, 3);
             _btnRefreshComputer.BackColor = Color.FromArgb(248, 250, 252);
             _btnRefreshComputer.FlatStyle = FlatStyle.Flat;
             _btnRefreshComputer.FlatAppearance.BorderColor = Color.FromArgb(220, 227, 236);
@@ -744,19 +759,22 @@ namespace DomainLockoutHelper
                 if (_lstCallerComputers.SelectedItem != null)
                     CallerSelectionChanged(null, null);
             };
+            _toolTip.SetToolTip(_btnRefreshComputer, "Re-run DNS, ICMP ping, and Active Directory object lookup for the selected target.");
 
             _btnCopyComputer = new Button();
-            _btnCopyComputer.Text = "Copy Computer Details";
-            _btnCopyComputer.Size = new Size(160, 34);
+            _btnCopyComputer.Text = "Copy Details";
+            _btnCopyComputer.Dock = DockStyle.Fill;
+            _btnCopyComputer.Margin = new Padding(4, 3, 0, 3);
             _btnCopyComputer.BackColor = Color.FromArgb(248, 250, 252);
             _btnCopyComputer.FlatStyle = FlatStyle.Flat;
             _btnCopyComputer.FlatAppearance.BorderColor = Color.FromArgb(220, 227, 236);
             _btnCopyComputer.Font = new Font("Segoe UI", 8.5F);
             _btnCopyComputer.Cursor = Cursors.Hand;
             _btnCopyComputer.Click += (s, e) => CopyToClipboard(_rtbComputerDetails.Text, "Computer details copied to clipboard.");
+            _toolTip.SetToolTip(_btnCopyComputer, "Copy computer details, DNS, and AD record to clipboard.");
 
-            compBtnLayout.Controls.Add(_btnRefreshComputer);
-            compBtnLayout.Controls.Add(_btnCopyComputer);
+            compBtnLayout.Controls.Add(_btnRefreshComputer, 0, 0);
+            compBtnLayout.Controls.Add(_btnCopyComputer, 1, 0);
             col2Layout.Controls.Add(compBtnLayout, 0, 2);
 
             // 4. Remote Reboot Button
@@ -813,24 +831,31 @@ namespace DomainLockoutHelper
             _lvSessions.SelectedIndexChanged += SessionSelectionChanged;
             col3Layout.Controls.Add(_lvSessions, 0, 0);
 
-            FlowLayoutPanel sessBtnLayout = new FlowLayoutPanel();
+            TableLayoutPanel sessBtnLayout = new TableLayoutPanel();
             sessBtnLayout.Dock = DockStyle.Fill;
-            sessBtnLayout.FlowDirection = FlowDirection.LeftToRight;
-            sessBtnLayout.WrapContents = false;
+            sessBtnLayout.ColumnCount = 2;
+            sessBtnLayout.RowCount = 1;
+            sessBtnLayout.Margin = new Padding(0);
+            sessBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44F));
+            sessBtnLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56F));
+            sessBtnLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
             _btnRefreshSessions = new Button();
             _btnRefreshSessions.Text = "Refresh Sessions";
-            _btnRefreshSessions.Size = new Size(150, 36);
+            _btnRefreshSessions.Dock = DockStyle.Fill;
+            _btnRefreshSessions.Margin = new Padding(0, 4, 4, 4);
             _btnRefreshSessions.BackColor = Color.FromArgb(248, 250, 252);
             _btnRefreshSessions.FlatStyle = FlatStyle.Flat;
             _btnRefreshSessions.FlatAppearance.BorderColor = Color.FromArgb(220, 227, 236);
             _btnRefreshSessions.Font = new Font("Segoe UI Semibold", 9F);
             _btnRefreshSessions.Cursor = Cursors.Hand;
             _btnRefreshSessions.Click += (s, e) => QueryQUserAsync(_selectedComputer);
+            _toolTip.SetToolTip(_btnRefreshSessions, "Re-query live user sessions on the selected computer via QUSER/QWINSTA.");
 
             _btnLogoffUser = new Button();
-            _btnLogoffUser.Text = "LOG OFF TARGET USER";
-            _btnLogoffUser.Size = new Size(185, 36);
+            _btnLogoffUser.Text = "LOG OFF USER SESSION";
+            _btnLogoffUser.Dock = DockStyle.Fill;
+            _btnLogoffUser.Margin = new Padding(4, 4, 0, 4);
             _btnLogoffUser.BackColor = Color.FromArgb(185, 28, 28); // red-700
             _btnLogoffUser.ForeColor = Color.White;
             _btnLogoffUser.FlatStyle = FlatStyle.Flat;
@@ -839,9 +864,10 @@ namespace DomainLockoutHelper
             _btnLogoffUser.Enabled = false;
             _btnLogoffUser.Cursor = Cursors.Hand;
             _btnLogoffUser.Click += LogoffUserClick;
+            _toolTip.SetToolTip(_btnLogoffUser, "Log off the selected live session after confirmation and re-verification.");
 
-            sessBtnLayout.Controls.Add(_btnRefreshSessions);
-            sessBtnLayout.Controls.Add(_btnLogoffUser);
+            sessBtnLayout.Controls.Add(_btnRefreshSessions, 0, 0);
+            sessBtnLayout.Controls.Add(_btnLogoffUser, 1, 0);
             col3Layout.Controls.Add(sessBtnLayout, 0, 1);
 
             Label lblSessionHelp = new Label();

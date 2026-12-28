@@ -24,8 +24,8 @@ This utility is designed for mission-critical enterprise and educational Active 
 
 ### 3. Enterprise EDR & Security Baseline Safety
 - **No Broad Reconnaissance Queries:** Never introduce recursive LDAP sweeps (such as `(objectCategory=computer)` querying operating systems across the directory), which trigger MITRE ATT&CK T1018 alerts in enterprise EDRs (e.g., SentinelOne, CrowdStrike, Microsoft Defender for Endpoint).
-- **Domain Controller Targeting:** Scope event log queries to the domain's Primary Domain Controller (PDC) emulator.
-- **Privacy & Compliance:** The application must remain 100% offline and deterministic. No authentication logs, usernames, IP addresses, or computer names may ever be transmitted outside the local machine or domain boundary.
+- **Domain Controller Targeting:** Scope event log queries to discovered Domain Controllers using bounded, read-only XPath filters (PDC emulator first for authoritative AD state and writes).
+- **Privacy & Compliance:** No authentication logs, usernames, IP addresses, or computer names may ever be transmitted outside the local machine or domain boundary. The only outbound HTTPS traffic allowed is the optional GitHub release check over TLS 1.2/1.3.
 
 ---
 
@@ -35,7 +35,7 @@ This utility is designed for mission-critical enterprise and educational Active 
 1. Double-click `Build-Executable.cmd` to compile the source code automatically using the built-in Microsoft .NET C# compiler (`csc.exe`).
 2. Alternatively, run the compiler manually from Command Prompt:
 ```cmd
-%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /out:AccountLockoutHelper.exe Program-Code.cs
+%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /win32manifest:app.manifest /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
 ```
 3. Verify that compilation completes with **0 errors and 0 warnings**.
 
