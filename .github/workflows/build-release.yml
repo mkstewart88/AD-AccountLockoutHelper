@@ -1,0 +1,260 @@
+name: Build & Publish Release (Manual)
+
+# Manual trigger only - no automatic runs on push, pull_request, or schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: "Which edition(s) to compile"
+        type: choice
+        required: true
+        default: both
+        options:
+          - both
+          - standard
+          - multidomain
+      publish_release:
+        description: "Upload compiled .exe file(s) and SHA256SUMS.txt to GitHub Releases"
+        type: boolean
+        required: true
+        default: true
+      tag_name:
+        description: "Release tag (leave blank to use v<VERSION>, e.g. v1.3.0)"
+        type: string
+        required: false
+        default: ""
+      make_latest:
+        description: "Mark this GitHub Release as Latest (used by the in-app updater)"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile Windows Executable(s)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+        run: |
+          $version = (Get-Content -Path "VERSION" -Raw).Trim()
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$') {
+            throw "Invalid VERSION file value: '$version'"
+          }
+
+          $tag = if ([string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            "v$version"
+          } else {
+            $env:INPUT_TAG.Trim()
+          }
+
+          if ($tag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$') {
+            throw "Invalid release tag format: '$tag'. Expected e.g. v1.3.0"
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Resolved version: $version"
+          Write-Host "Resolved tag: $tag"
+
+      - name: Compile selected edition(s) with csc.exe
+        shell: pwsh
+        env:
+          EDITION: ${{ github.event.inputs.edition }}
+        run: |
+          $cscCandidates = @(
+            "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+            "$env:SystemRoot\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          )
+          $csc = $cscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $csc) {
+            throw "Could not locate Microsoft .NET Framework 4.x csc.exe compiler."
+          }
+          Write-Host "Using compiler: $csc"
+
+          $outDir = Join-Path $PWD "release-out"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          function Build-And-Verify {
+            param (
+              [string]$SourceFile,
+              [string]$OutputName,
+              [string[]]$References
+            )
+            $outPath = Join-Path $outDir $OutputName
+            $cscArgs = @(
+              "/nologo",
+              "/target:winexe",
+              "/platform:anycpu",
+              "/optimize+",
+              "/win32manifest:app.manifest",
+              "/out:$outPath"
+            )
+            foreach ($r in $References) {
+              $cscArgs += "/r:$r"
+            }
+            $cscArgs += $SourceFile
+
+            Write-Host "Compiling $SourceFile -> $OutputName ..."
+            & $csc @cscArgs | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+              throw "Compilation failed for $SourceFile with exit code $LASTEXITCODE."
+            }
+
+            $fileInfo = Get-Item -Path $outPath
+            if ($fileInfo.Length -lt 10240) {
+              throw "Compiled file $OutputName is unexpectedly small ($($fileInfo.Length) bytes)."
+            }
+
+            $fs = [System.IO.File]::OpenRead($outPath)
+            try {
+              $b0 = $fs.ReadByte()
+              $b1 = $fs.ReadByte()
+            } finally {
+              $fs.Dispose()
+            }
+            if ($b0 -ne 0x4D -or $b1 -ne 0x5A) {
+              throw "Compiled file $OutputName failed PE (MZ) header check."
+            }
+
+            $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "Built $OutputName ($($fileInfo.Length) bytes) SHA256=$hash"
+            return "$hash  $OutputName"
+          }
+
+          $commonRefs = @(
+            "System.dll",
+            "System.Core.dll",
+            "System.Drawing.dll",
+            "System.Windows.Forms.dll",
+            "System.DirectoryServices.dll",
+            "System.DirectoryServices.AccountManagement.dll"
+          )
+
+          $checksumLines = @()
+          if ($env:EDITION -eq "both" -or $env:EDITION -eq "standard") {
+            $checksumLines += Build-And-Verify -SourceFile "Program-Code.cs" -OutputName "AccountLockoutHelper.exe" -References $commonRefs
+          }
+          if ($env:EDITION -eq "both" -or $env:EDITION -eq "multidomain") {
+            $multiRefs = $commonRefs + @("System.Security.dll")
+            $checksumLines += Build-And-Verify -SourceFile "Program-Code-MultiDomain.cs" -OutputName "AccountLockoutHelper-MultiDomain.exe" -References $multiRefs
+          }
+
+          $sumFile = Join-Path $outDir "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($sumFile, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content $sumFile
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AccountLockoutHelper-${{ steps.meta.outputs.tag }}-${{ github.event.inputs.edition }}
+          path: release-out/*
+          retention-days: 30
+
+      - name: Publish or update GitHub Release
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          EDITION: ${{ github.event.inputs.edition }}
+          MAKE_LATEST: ${{ github.event.inputs.make_latest }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          $outDir = Join-Path $PWD "release-out"
+          $builtFiles = @(Get-ChildItem -Path $outDir -Filter "*.exe" | ForEach-Object { $_.FullName })
+          if ($builtFiles.Count -eq 0) {
+            throw "No compiled .exe files found in release-out."
+          }
+
+          $sumPath = Join-Path $outDir "SHA256SUMS.txt"
+          $releaseExists = $false
+          & gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            Write-Host "Release $env:TAG already exists. Merging checksums and uploading updated assets..."
+            $mergedMap = @{}
+
+            # Preserve existing checksums for editions not rebuilt in this run
+            $tempExisting = Join-Path $env:RUNNER_TEMP "existing-SHA256SUMS.txt"
+            & gh release download $env:TAG --pattern "SHA256SUMS.txt" --output $tempExisting --clobber *> $null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $tempExisting)) {
+              foreach ($line in Get-Content $tempExisting) {
+                if ($line -match '^([A-Fa-f0-9]{64})\s+(.+)$') {
+                  $mergedMap[$Matches[2].Trim()] = "$($Matches[1].ToLowerInvariant())  $($Matches[2].Trim())"
+                }
+              }
+            }
+
+            foreach ($line in Get-Content $sumPath) {
+              if ($line -match '^([A-Fa-f0-9]{64})\s+(.+)$') {
+                $mergedMap[$Matches[2].Trim()] = "$($Matches[1].ToLowerInvariant())  $($Matches[2].Trim())"
+              }
+            }
+
+            $mergedLines = $mergedMap.Keys | Sort-Object | ForEach-Object { $mergedMap[$_] }
+            [System.IO.File]::WriteAllLines($sumPath, $mergedLines, (New-Object System.Text.UTF8Encoding($false)))
+
+            $uploadFiles = $builtFiles + @($sumPath)
+            & gh release upload $env:TAG @uploadFiles --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to upload assets to existing release $env:TAG."
+            }
+
+            if ($env:MAKE_LATEST -eq "true") {
+              & gh release edit $env:TAG --latest
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to mark release $env:TAG as latest."
+              }
+            }
+          } else {
+            Write-Host "Creating new GitHub Release $env:TAG..."
+            $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+            $notesText = ""
+            if (Test-Path "CHANGELOG.md") {
+              $changelog = Get-Content -Path "CHANGELOG.md" -Raw
+              $escapedVer = [regex]::Escape($env:VERSION)
+              $m = [regex]::Match($changelog, "(##\s*\[$escapedVer\][\s\S]*?)(?=\r?\n##\s*\[|\z)")
+              if ($m.Success) {
+                $notesText = $m.Groups[1].Value.Trim()
+              }
+            }
+
+            $latestFlag = if ($env:MAKE_LATEST -eq "true") { "--latest" } else { "--latest=false" }
+            $createArgs = @(
+              "release", "create", $env:TAG
+            ) + $builtFiles + @($sumPath) + @(
+              "--title", "Account Lockout Helper $env:TAG",
+              "--target", $env:COMMIT_SHA,
+              $latestFlag
+            )
+
+            if (-not [string]::IsNullOrWhiteSpace($notesText)) {
+              [System.IO.File]::WriteAllText($notesFile, $notesText, (New-Object System.Text.UTF8Encoding($false)))
+              $createArgs += @("--notes-file", $notesFile)
+            } else {
+              $createArgs += "--generate-notes"
+            }
+
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create GitHub Release $env:TAG."
+            }
+          }
+
+          Write-Host "Done! Download compiled binaries from the GitHub Releases page for tag $env:TAG."

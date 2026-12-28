@@ -138,21 +138,31 @@ Choose the edition that matches how and where you administer Active Directory:
 | **`app.manifest`** | Application manifest (`asInvoker`, `1.3.0.0`, Windows 10/11 / Server 2016–2025 compatibility). |
 | **`Build-MultiDomain.cmd`** | Compiles `Program-Code-MultiDomain.cs` (with `app.manifest`) into `AccountLockoutHelper-MultiDomain.exe` (**Multi-Domain & Credential-Vault Edition**). |
 | **`Program-Code-MultiDomain.cs`** | C# source for the Multi-Domain Edition (Saved Profiles, DPAPI/PBKDF2 vaults, `WNetAddConnection2W`). |
+| **`.github/workflows/build-release.yml`** | Manual-only GitHub Actions workflow (`workflow_dispatch`) that compiles either or both `.exe` editions with `csc.exe` and uploads them plus `SHA256SUMS.txt` to **Releases**. |
 
 ---
 
 ## How to Build & Run
 
-### Step 1: Run a Build Script to Compile
+### Option A: Compile & Download from GitHub Releases (Manual Action)
+No GitHub Actions run automatically on push, pull requests, or a schedule. When you want compiled `.exe` files on GitHub:
+1. Open your repository's **Actions** tab on GitHub.
+2. Select **Build & Publish Release (Manual)** and click **Run workflow**.
+3. Choose the edition (`both`, `standard`, or `multidomain`), leave **Upload to GitHub Releases** checked, and optionally enter a custom tag (blank uses `v<VERSION>`, e.g. `v1.3.0`).
+4. When the run finishes, download **`AccountLockoutHelper.exe`**, **`AccountLockoutHelper-MultiDomain.exe`**, and **`SHA256SUMS.txt`** directly from **Releases** (or from the workflow run's **Artifacts**).
+
+### Option B: Compile Locally on Windows
+
+#### Step 1: Run a Build Script to Compile
 1. Double-click **`Build-Executable.cmd`** for the **Domain-Joined Zero-EDR Edition** (`AccountLockoutHelper.exe`), OR double-click **`Build-MultiDomain.cmd`** for the **Multi-Domain Edition** (`AccountLockoutHelper-MultiDomain.exe`).
 2. Each script locates the built-in Microsoft .NET C# compiler (`csc.exe`) and compiles its matching `.cs` source file in ~2 seconds.
 3. Once compilation finishes, the script asks if you want to launch the generated `.exe` immediately!
 
-### Step 2: Run or Distribute the Compiled `.exe`
+#### Step 2: Run or Distribute the Compiled `.exe`
 1. Double-click **`AccountLockoutHelper.exe`** (or **`AccountLockoutHelper-MultiDomain.exe`**).
 2. **Standalone Deployment Note:** Once compiled, **only the single `.exe` file is required**. You can copy just that `.exe` to a network share, USB flash drive, or Windows PC without any `.cs`, `.cmd`, or external DLL files.
 
-### Manual Compilation (Alternative)
+#### Manual Compilation (Alternative)
 If you prefer to compile manually from Command Prompt or PowerShell:
 ```cmd
 :: Domain-Joined Zero-EDR Edition (no System.Security.dll needed)
