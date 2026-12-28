@@ -16,7 +16,7 @@ can match your workstation environment and enterprise EDR/MDR posture:
    - Header actions: [v1.3.0] -> [GitHub] -> [Dark Mode] -> [Refresh (F5)]
 
 2. AccountLockoutHelper-MultiDomain.exe (Multi-Domain & Credential-Vault Edition)
-   - Source: Program-Code-MultiDomain.cs | Builder: Build-MultiDomain.cmd
+   - Source: Program-Code-MultiDomain.cs + app.manifest | Builder: Build-MultiDomain.cmd
    - For non-domain-joined workstations, support laptops, jump boxes, or
      multi-forest administration requiring saved encrypted profiles.
    - Uses Windows ProtectedData vaults, optional PBKDF2 Master Passphrase, and
@@ -52,7 +52,7 @@ Domain-Joined Zero-EDR Edition:
   %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /win32manifest:app.manifest /out:AccountLockoutHelper.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll Program-Code.cs
 
 Multi-Domain Edition:
-  %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /out:AccountLockoutHelper-MultiDomain.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll /r:System.Security.dll Program-Code-MultiDomain.cs
+  %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:anycpu /optimize+ /win32manifest:app.manifest /out:AccountLockoutHelper-MultiDomain.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.DirectoryServices.dll /r:System.DirectoryServices.AccountManagement.dll /r:System.Security.dll Program-Code-MultiDomain.cs
 
 ================================================================================
 BUILT-IN FORENSIC CAPABILITIES (BOTH EDITIONS):
@@ -63,6 +63,10 @@ BUILT-IN FORENSIC CAPABILITIES (BOTH EDITIONS):
 * Account Unlock Accountability (Event 4767 & FGPP / PSO auto-unlock)
 * Enterprise 802.1X Wi-Fi / NPS RADIUS Troubleshooting Playbook
 * Multi-Event Targeted Forensics (Events 4625, 4771, 4624, 4740, 4776, 4767, 4724)
+  with prioritized caps & event-code-driven remediation recommendations
+* Safe-Default Confirmation Prompts (No / Cancel) for all user, session,
+  computer, profile, vault, and update actions
+* Atomic Vault Writes & Sequential-First-DC 1-Strike Guard (Multi-Domain Edition)
 * Dual-Box Caller Computers & Notable Client IPs Separation with Reverse DNS
 * Targeted Active Directory Computer Object Inspection
 * Caller Host ICMP Ping & DNS Resolution

@@ -559,7 +559,49 @@ namespace DomainLockoutHelper
 
         public static void WriteTextAtomically(string path, string contents)
         {
-            File.WriteAllText(path, contents, Encoding.UTF8);
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(contents ?? "");
+                using (FileStream fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        File.Replace(tempPath, path, null, true);
+                    }
+                    catch
+                    {
+                        string bakPath = path + ".bak";
+                        try { if (File.Exists(bakPath)) File.Delete(bakPath); } catch { }
+                        File.Move(path, bakPath);
+                        try
+                        {
+                            File.Move(tempPath, path);
+                            try { File.Delete(bakPath); } catch { }
+                        }
+                        catch
+                        {
+                            try { if (!File.Exists(path) && File.Exists(bakPath)) File.Move(bakPath, path); } catch { }
+                            throw;
+                        }
+                    }
+                }
+                else
+                {
+                    File.Move(tempPath, path);
+                }
+            }
+            finally
+            {
+                DeleteFileSafe(tempPath);
+            }
         }
 
         public static void DeleteFileSafe(string filePath)
@@ -1196,6 +1238,10 @@ namespace DomainLockoutHelper
             byte[] payloadBytes = Encoding.UTF8.GetBytes(MiniJson.Serialize(secretDict));
 
             bool usePass = !string.IsNullOrEmpty(masterPassphrase);
+            if (!usePass && GetMasterVaultMeta().Enabled)
+            {
+                throw new InvalidOperationException("Master Passphrase is enabled. Unlock or enter the Master Passphrase before saving encrypted credentials.");
+            }
             byte[] scopeTag;
             string passSaltB64 = "";
             int passIters = LocalSecretHelper.DEFAULT_KDF_ITERATIONS;
@@ -1953,7 +1999,11 @@ namespace DomainLockoutHelper
 
             try
             {
-                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
+                catch
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                }
 
                 List<string> candidateRepos = new List<string>();
                 candidateRepos.Add(repo);
@@ -1980,26 +2030,39 @@ namespace DomainLockoutHelper
                             wc.Headers.Add("Accept", "application/vnd.github+json");
                             wc.Headers.Add("Cache-Control", "no-cache");
                             string json = wc.DownloadString(apiUrl);
-                            Match tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
-                            if (tagMatch.Success)
+                            object parsed = MiniJson.Deserialize(json);
+                            List<object> relList = parsed as List<object>;
+                            if (relList != null && relList.Count > 0)
                             {
-                                relVer = tagMatch.Groups[1].Value.TrimStart('v', 'V');
-                                Match nameMatch = Regex.Match(json, "\"name\"\\s*:\\s*\"([^\"]+)\"");
-                                if (nameMatch.Success) releaseName = nameMatch.Groups[1].Value;
-                                Match bodyMatch = Regex.Match(json, "\"body\"\\s*:\\s*\"([^\"]*)\"");
-                                if (bodyMatch.Success)
+                                Dictionary<string, object> firstRel = relList[0] as Dictionary<string, object>;
+                                if (firstRel != null)
                                 {
-                                    try { releaseNotes = Regex.Unescape(bodyMatch.Groups[1].Value); }
-                                    catch { releaseNotes = bodyMatch.Groups[1].Value; }
-                                }
-                                MatchCollection exeMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.exe)\"");
-                                foreach (Match em in exeMatches)
-                                {
-                                    string u = em.Groups[1].Value;
-                                    if (u.IndexOf("MultiDomain", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    string tagVal = MiniJson.GetString(firstRel, "tag_name", "");
+                                    if (!string.IsNullOrEmpty(tagVal))
                                     {
-                                        foundUrl = u;
-                                        break;
+                                        relVer = tagVal.TrimStart('v', 'V');
+                                        releaseName = MiniJson.GetString(firstRel, "name", "");
+                                        releaseNotes = MiniJson.GetString(firstRel, "body", "");
+                                        object assetsObj;
+                                        if (firstRel.TryGetValue("assets", out assetsObj))
+                                        {
+                                            List<object> assets = assetsObj as List<object>;
+                                            if (assets != null)
+                                            {
+                                                foreach (object ao in assets)
+                                                {
+                                                    Dictionary<string, object> asset = ao as Dictionary<string, object>;
+                                                    if (asset == null) continue;
+                                                    string u = MiniJson.GetString(asset, "browser_download_url", "");
+                                                    if (u.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                                                        u.IndexOf("MultiDomain", StringComparison.OrdinalIgnoreCase) >= 0)
+                                                    {
+                                                        foundUrl = u;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4310,7 +4373,7 @@ namespace DomainLockoutHelper
                         int totalDcs = dcs.Count;
                         string queryStr = string.Format("*[System[((EventID=4740 or EventID=4767)) and TimeCreated[timediff(@SystemTime) <= {0}]]]", windowMs);
 
-                        DomainProfileManager.RunBoundedParallel(dcs, 4, delegate(string dc)
+                        Action<string> scanSingleDc = delegate(string dc)
                         {
                             if (guardTripped || this.IsDisposed || scanSeq != _scanLoadSeq) return;
                             try
@@ -4323,9 +4386,10 @@ namespace DomainLockoutHelper
 
                                     using (EventLogReader reader = new EventLogReader(elq))
                                     {
+                                        Stopwatch dcSw = Stopwatch.StartNew();
                                         EventRecord record;
                                         int count = 0;
-                                        while (count < 800 && (record = reader.ReadEvent(TimeSpan.FromSeconds(3))) != null)
+                                        while (count < 800 && dcSw.ElapsedMilliseconds <= 15000 && (record = reader.ReadEvent(TimeSpan.FromSeconds(3))) != null)
                                         {
                                             using (record)
                                             {
@@ -4414,7 +4478,23 @@ namespace DomainLockoutHelper
                                     catch { }
                                 }
                             }
-                        });
+                        };
+
+                        if (auth.LoadedFromVault && dcs.Count > 1)
+                        {
+                            // Probe the first DC sequentially so the 1-strike credential guard trips before fanning out.
+                            scanSingleDc(dcs[0]);
+                            if (!guardTripped && !hasCredAuthFailure && !this.IsDisposed && scanSeq == _scanLoadSeq)
+                            {
+                                List<string> remainingDcs = new List<string>(dcs.Count - 1);
+                                for (int di = 1; di < dcs.Count; di++) remainingDcs.Add(dcs[di]);
+                                DomainProfileManager.RunBoundedParallel(remainingDcs, 4, scanSingleDc);
+                            }
+                        }
+                        else
+                        {
+                            DomainProfileManager.RunBoundedParallel(dcs, 4, scanSingleDc);
+                        }
 
                         // Sort all event lists by TimeCreated descending so newest events appear first
                         foreach (var list in eventMap.Values)
@@ -5331,7 +5411,7 @@ namespace DomainLockoutHelper
                                     {
                                         caller = GetNamedEventDataFromXml(xml, "Workstation");
                                         subStatus = GetNamedEventDataFromXml(xml, "Status");
-                                        if (string.IsNullOrEmpty(subStatus)) subStatus = "0xC000006A (Bad Password)";
+                                        if (string.IsNullOrEmpty(subStatus)) subStatus = "Unknown Status";
                                     }
                                     else if (id == 4767)
                                     {
@@ -6291,7 +6371,7 @@ namespace DomainLockoutHelper
                 d = p[1];
             }
             if (!string.Equals(u, curUser, StringComparison.OrdinalIgnoreCase)) return false;
-            if (string.IsNullOrEmpty(d) || string.IsNullOrEmpty(curDom)) return true;
+            if (string.IsNullOrEmpty(d) || string.IsNullOrEmpty(curDom)) return false;
             return DomainProfileManager.DomainsMatch(d, curDom);
         }
 
@@ -7228,14 +7308,6 @@ namespace DomainLockoutHelper
             bool prevEnabled = _btnLogoffUser != null ? _btnLogoffUser.Enabled : false;
             try
             {
-                if (_domainInfoLabel.Text.Contains("DEMO MODE"))
-                {
-                    MessageBox.Show(string.Format("User '{0}' logged off from {1} successfully! [Demo Mode]", _selectedSession.UserName, cleanHost), "Logoff Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    _lvSessions.Items.Clear();
-                    _btnLogoffUser.Enabled = false;
-                    return;
-                }
-
                 if (_btnLogoffUser != null) _btnLogoffUser.Enabled = false;
                 Cursor.Current = Cursors.WaitCursor;
                 _statusLabel.Text = string.Format("Verifying & logging off session {0} ({1}) on {2}...", _selectedSession.SessionId, _selectedSession.UserName, cleanHost);
@@ -7332,10 +7404,12 @@ namespace DomainLockoutHelper
             string sam = _selectedUser.SamAccountName;
 
             DialogResult confirm = MessageBox.Show(
+                this,
                 string.Format("Do you want to unlock the account '{0}' in Active Directory?\r\n\r\nThis clears the account lockout only. It does not change the password.", sam),
                 "Confirm Account Unlock",
                 MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2);
 
             if (confirm != DialogResult.Yes) return;
 
@@ -7712,6 +7786,30 @@ namespace DomainLockoutHelper
             string s = status.Trim();
             if (s.Equals("0xC000006A", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225578", StringComparison.OrdinalIgnoreCase))
                 return "0xC000006A (Bad Password)";
+            if (s.Equals("0xC0000064", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225572", StringComparison.OrdinalIgnoreCase))
+                return "0xC0000064 (Unknown User)";
+            if (s.Equals("0xC000006D", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225581", StringComparison.OrdinalIgnoreCase))
+                return "0xC000006D (Logon Failure / Bad User or Password)";
+            if (s.Equals("0xC000006E", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225582", StringComparison.OrdinalIgnoreCase))
+                return "0xC000006E (Account Restriction)";
+            if (s.Equals("0xC000006F", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225583", StringComparison.OrdinalIgnoreCase))
+                return "0xC000006F (Outside Logon Hours)";
+            if (s.Equals("0xC0000070", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225584", StringComparison.OrdinalIgnoreCase))
+                return "0xC0000070 (Workstation Restriction)";
+            if (s.Equals("0xC0000133", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225779", StringComparison.OrdinalIgnoreCase))
+                return "0xC0000133 (Clock Skew Too Great)";
+            if (s.Equals("0xC000015B", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225819", StringComparison.OrdinalIgnoreCase))
+                return "0xC000015B (Logon Type Not Granted)";
+            if (s.Equals("0x0", StringComparison.OrdinalIgnoreCase) || s.Equals("0", StringComparison.OrdinalIgnoreCase))
+                return "0x0 (Validation Success)";
+            if (s.Equals("0x19", StringComparison.OrdinalIgnoreCase) || s.Equals("25", StringComparison.OrdinalIgnoreCase))
+                return "0x19 (Kerberos Pre-Auth Required)";
+            if (s.Equals("0x25", StringComparison.OrdinalIgnoreCase) || s.Equals("37", StringComparison.OrdinalIgnoreCase))
+                return "0x25 (Kerberos Clock Skew Too Great)";
+            if (s.Equals("0x6", StringComparison.OrdinalIgnoreCase) || s.Equals("6", StringComparison.OrdinalIgnoreCase))
+                return "0x6 (Kerberos Client Not Found)";
+            if (s.Equals("0xC", StringComparison.OrdinalIgnoreCase) || s.Equals("12", StringComparison.OrdinalIgnoreCase))
+                return "0xC (Policy / Logon Hours / Workstation Restriction)";
             if (s.Equals("0xC0000234", StringComparison.OrdinalIgnoreCase) || s.Equals("3221226036", StringComparison.OrdinalIgnoreCase))
                 return "0xC0000234 (Account Locked Out)";
             if (s.Equals("0xC0000072", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225586", StringComparison.OrdinalIgnoreCase))
@@ -8365,7 +8463,8 @@ namespace DomainLockoutHelper
                     "Profile names and domain hostnames will remain intact. Continue?",
                     "Confirm Reset Saved Credentials",
                     MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
                 if (confirm == DialogResult.Yes)
                 {
                     DomainProfileStore tmpStore = DomainProfileManager.LoadProfiles("", "");
@@ -9475,7 +9574,7 @@ namespace DomainLockoutHelper
         private void DeleteProfileClick()
         {
             if (_selectedProfile == null) return;
-            if (MessageBox.Show(this, string.Format("Delete profile '{0}' and securely wipe any saved encrypted credentials?", _selectedProfile.Name), "Confirm Delete Profile", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+            if (MessageBox.Show(this, string.Format("Delete profile '{0}' and securely wipe any saved encrypted credentials?", _selectedProfile.Name), "Confirm Delete Profile", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
             {
                 DomainProfile target = _selectedProfile;
                 _selectedProfile = null;
@@ -9488,7 +9587,7 @@ namespace DomainLockoutHelper
         private void PurgeVaultClick()
         {
             if (_selectedProfile == null) return;
-            if (MessageBox.Show(this, string.Format("Securely overwrite and purge saved encrypted credentials for '{0}'?", _selectedProfile.Name), "Purge Saved Vault", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            if (MessageBox.Show(this, string.Format("Securely overwrite and purge saved encrypted credentials for '{0}'?", _selectedProfile.Name), "Purge Saved Vault", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
             {
                 DomainProfileManager.RemoveProfileCredentialVault(_selectedProfile, false, "NONE", "Manually purged by administrator.");
                 _txtPassword.Clear();
@@ -9870,7 +9969,17 @@ namespace DomainLockoutHelper
             _btnUpdate.Font = new Font("Segoe UI Semibold", 9F);
             _btnUpdate.Cursor = Cursors.Hand;
             _btnUpdate.Enabled = false;
-            _btnUpdate.Click += (s, e) => StartDownloadAndSelfUpdate();
+            _btnUpdate.Click += (s, e) =>
+            {
+                DialogResult confirm = MessageBox.Show(
+                    this,
+                    string.Format("Download, replace this executable, and restart?\r\n\r\nSource Repository: {0}", _txtRepo.Text.Trim()),
+                    "Confirm Application Update",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2);
+                if (confirm == DialogResult.Yes) StartDownloadAndSelfUpdate();
+            };
             this.Controls.Add(_btnUpdate);
 
             _btnClose = new Button();
@@ -10042,7 +10151,11 @@ namespace DomainLockoutHelper
 
                 try
                 {
-                    try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+                    try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
+                catch
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                }
 
                     if (!DomainProfileManager.IsValidGitHubRepoSlug(repo))
                     {
@@ -10144,13 +10257,17 @@ namespace DomainLockoutHelper
 
                         using (Process cscProc = Process.Start(cscPsi))
                         {
-                            string cscOut = cscProc.StandardOutput.ReadToEnd();
-                            string cscErr = cscProc.StandardError.ReadToEnd();
+                            StringBuilder outSb = new StringBuilder();
+                            StringBuilder errSb = new StringBuilder();
+                            cscProc.OutputDataReceived += (s, ea) => { if (ea.Data != null) outSb.AppendLine(ea.Data); };
+                            cscProc.ErrorDataReceived += (s, ea) => { if (ea.Data != null) errSb.AppendLine(ea.Data); };
+                            cscProc.BeginOutputReadLine();
+                            cscProc.BeginErrorReadLine();
                             cscProc.WaitForExit();
 
                             if (cscProc.ExitCode != 0 || !File.Exists(newExePath))
                             {
-                                throw new Exception("Compilation failed (Exit " + cscProc.ExitCode + "):\r\n" + cscOut + "\r\n" + cscErr);
+                                throw new Exception("Compilation failed (Exit " + cscProc.ExitCode + "):\r\n" + outSb.ToString() + "\r\n" + errSb.ToString());
                             }
                         }
 
@@ -10164,7 +10281,15 @@ namespace DomainLockoutHelper
 
                     try { if (File.Exists(backupExePath)) File.Delete(backupExePath); } catch { }
                     File.Move(currentExePath, backupExePath);
-                    File.Copy(newExePath, currentExePath, true);
+                    try
+                    {
+                        File.Copy(newExePath, currentExePath, true);
+                    }
+                    catch
+                    {
+                        try { if (!File.Exists(currentExePath) && File.Exists(backupExePath)) File.Move(backupExePath, currentExePath); } catch { }
+                        throw;
+                    }
                     try { File.Delete(newExePath); } catch { }
 
                     AppendLog("[RESTART] Launching updated AccountLockoutHelper-MultiDomain.exe...", Color.FromArgb(22, 163, 74));

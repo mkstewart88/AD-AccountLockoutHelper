@@ -12,9 +12,10 @@ WHICH EDITION SHOULD I USE?
      System.Security.dll, and zero on-host csc.exe updater.
 
 2. MULTI-DOMAIN & CREDENTIAL-VAULT EDITION (Saved Multi-Domain Profiles)
-   * Files: Program-Code-MultiDomain.cs + Build-MultiDomain.cmd -> AccountLockoutHelper-MultiDomain.exe
-   * Adds saved Windows ProtectedData vaults, optional PBKDF2 Master Passphrase,
-     and mpr.dll WNetAddConnection2W (IPC$). (CreateProcessWithLogonW removed.)
+   * Files: Program-Code-MultiDomain.cs + app.manifest + Build-MultiDomain.cmd -> AccountLockoutHelper-MultiDomain.exe
+   * Adds saved Windows ProtectedData vaults (atomic writes), optional PBKDF2
+     Master Passphrase, sequential-first-DC 1-strike guard, and mpr.dll
+     WNetAddConnection2W (IPC$). (CreateProcessWithLogonW removed.)
    * Note: Win32 network/vault APIs may trigger strict EDR heuristics.
 
 ----------------------------------------------------------------------
@@ -40,6 +41,7 @@ FORENSIC CAPABILITIES (BOTH EDITIONS):
 2. Deep User Security Attributes & FGPP/PSO Auto-Unlock Detection
 3. Smoking-Gun [CONFIRMED STALE CREDENTIALS] Correlation (72h pwdLastSet)
 4. Targeted Multi-DC Event Forensics (4740, 4771, 4625, 4776, 4767, 4724, 4624)
+   with prioritized caps & code-driven recommendations
 5. Dual-Box Caller Computers & Notable Client IPs with Reverse DNS PTR
 6. AD Computer Inspection + ICMP Ping + DNS Resolution
 7. Remote Session Lookup (QUSER / QWINSTA / LSM EventLog), Logoff & Reboot

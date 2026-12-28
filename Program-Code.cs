@@ -324,9 +324,19 @@ namespace DomainLockoutHelper
         private Label _lblTitle;
         private StatusStrip _statusStrip;
         private ToolTip _toolTip;
+        private Font _targetRowFont;
 
         public MainForm()
         {
+            _targetRowFont = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            this.Disposed += delegate
+            {
+                if (_targetRowFont != null)
+                {
+                    _targetRowFont.Dispose();
+                    _targetRowFont = null;
+                }
+            };
             LoadSavedSettings();
             InitializeComponent();
             if (_isDarkMode) ApplyTheme(true);
@@ -1114,7 +1124,7 @@ namespace DomainLockoutHelper
                             {
                                 _savedGitHubRepo = line.Substring("LastGitHubRepo=".Length).Trim();
                             }
-                            else if (line.StartsWith("DarkMode=", StringComparison.OrdinalIgnoreCase) && !foundDarkInRegistry)
+                            else if (line.StartsWith("DarkMode=", StringComparison.OrdinalIgnoreCase))
                             {
                                 string ds = line.Substring("DarkMode=".Length).Trim();
                                 _isDarkMode = ds == "1" || ds.Equals("true", StringComparison.OrdinalIgnoreCase);
@@ -2689,11 +2699,13 @@ namespace DomainLockoutHelper
                             }
                         }
 
+                        bool selectedChangedToResolved = false;
                         _suppressComputerSelection = true;
                         try
                         {
                             CallerComputerItem selComp = _lstCallerComputers.SelectedItem as CallerComputerItem;
                             string selCompName = selComp != null ? selComp.ComputerName : null;
+                            string selPrevResolved = selComp != null ? selComp.ResolvedHostname : null;
                             _lstCallerComputers.BeginUpdate();
                             _lstCallerComputers.Items.Clear();
                             int restoreIdx = -1;
@@ -2709,7 +2721,11 @@ namespace DomainLockoutHelper
                             {
                                 _lstCallerComputers.Items.Add(item);
                                 if (selCompName != null && string.Equals(item.ComputerName, selCompName, StringComparison.OrdinalIgnoreCase))
+                                {
                                     restoreIdx = idx;
+                                    if (string.IsNullOrEmpty(selPrevResolved) && !string.IsNullOrEmpty(item.ResolvedHostname))
+                                        selectedChangedToResolved = true;
+                                }
                                 idx++;
                             }
                             _lstCallerComputers.EndUpdate();
@@ -2720,7 +2736,21 @@ namespace DomainLockoutHelper
                             _suppressComputerSelection = false;
                         }
 
-                        if (_lstCallerComputers.Items.Count > 0 && _lstCallerComputers.SelectedIndex == -1)
+                        HashSet<string> updatedCombinedKeys = new HashSet<string>(callerMap.Keys, StringComparer.OrdinalIgnoreCase);
+                        foreach (var item in filteredIpItems)
+                        {
+                            updatedCombinedKeys.Add(item.ComputerName);
+                        }
+                        if (_selectedUser != null && _selectedUser.SamAccountName == user.SamAccountName)
+                        {
+                            RenderAccountDetails(user, updatedCombinedKeys);
+                        }
+
+                        if (selectedChangedToResolved)
+                        {
+                            CallerSelectionChanged(this, EventArgs.Empty);
+                        }
+                        else if (_lstCallerComputers.Items.Count > 0 && _lstCallerComputers.SelectedIndex == -1)
                         {
                             _lstCallerComputers.SelectedIndex = 0;
                         }
@@ -2798,10 +2828,19 @@ namespace DomainLockoutHelper
             }
 
             long lockoutWindowMs = (long)Math.Max(1, windowDays) * 86400000L;
-            string xpath = string.Format(
-                "*[System[(((EventID=4625 or EventID=4771 or EventID=4740 or EventID=4776 or EventID=4767 or EventID=4724) and TimeCreated[timediff(@SystemTime) <= {0}]) or (EventID=4624 and TimeCreated[timediff(@SystemTime) <= 86400000]))]] and {1}",
-                lockoutWindowMs,
-                userTargetFilter);
+            // Prioritize critical lockout & authentication failure events so high-volume 4624/4776 traffic cannot crowd them out.
+            string[] passQueries = new string[]
+            {
+                string.Format(
+                    "*[System[(EventID=4740 or EventID=4625 or EventID=4771 or EventID=4767 or EventID=4724) and TimeCreated[timediff(@SystemTime) <= {0}]]] and {1}",
+                    lockoutWindowMs,
+                    userTargetFilter),
+                string.Format(
+                    "*[System[((EventID=4776 and TimeCreated[timediff(@SystemTime) <= {0}]) or (EventID=4624 and TimeCreated[timediff(@SystemTime) <= 86400000]))]] and {1}",
+                    lockoutWindowMs,
+                    userTargetFilter)
+            };
+            int[] passCaps = new int[] { 50, 25 };
 
             List<LockoutEventItem> deepEvents = new List<LockoutEventItem>();
             object deepLock = new object();
@@ -2812,32 +2851,35 @@ namespace DomainLockoutHelper
                 List<LockoutEventItem> dcEvents = new List<LockoutEventItem>();
                 try
                 {
-                    // Targeted query strictly for this single user, bounded to selected window (4624 capped at 24h), NEWEST FIRST (max 50 per DC)
-                    EventLogQuery query = new EventLogQuery("Security", PathType.LogName, xpath);
-                    query.ReverseDirection = true;
                     using (EventLogSession elSession = CreateEventLogSession(dc, dom))
                     {
-                        query.Session = elSession;
                         Stopwatch dcSw = Stopwatch.StartNew();
-
-                        using (EventLogReader reader = new EventLogReader(query))
+                        for (int passIdx = 0; passIdx < passQueries.Length; passIdx++)
                         {
-                            EventRecord record;
-                            int count = 0;
-                            while (count < 50 && (record = reader.ReadEvent(TimeSpan.FromSeconds(3))) != null)
-                            {
-                                using (record)
-                                {
-                                    if (dcSw.ElapsedMilliseconds > 3000) break;
-                                    count++;
-                                    int id = record.Id;
-                                    string caller = null;
-                                    string sourceIp = null;
-                                    string logonType = null;
-                                    string subStatus = null;
-                                    string unlockedByVal = null;
+                            if (this.IsDisposed || querySeq != _forensicsQuerySeq || dcSw.ElapsedMilliseconds > 4500) break;
+                            EventLogQuery query = new EventLogQuery("Security", PathType.LogName, passQueries[passIdx]);
+                            query.ReverseDirection = true;
+                            query.Session = elSession;
 
-                                    string xml = null;
+                            using (EventLogReader reader = new EventLogReader(query))
+                            {
+                                EventRecord record;
+                                int count = 0;
+                                int maxForPass = passCaps[passIdx];
+                                while (count < maxForPass && (record = reader.ReadEvent(TimeSpan.FromSeconds(3))) != null)
+                                {
+                                    using (record)
+                                    {
+                                        if (dcSw.ElapsedMilliseconds > 4500) break;
+                                        count++;
+                                        int id = record.Id;
+                                        string caller = null;
+                                        string sourceIp = null;
+                                        string logonType = null;
+                                        string subStatus = null;
+                                        string unlockedByVal = null;
+
+                                        string xml = null;
                                     try { xml = record.ToXml(); } catch { }
 
                                     if (id == 4625)
@@ -2915,6 +2957,7 @@ namespace DomainLockoutHelper
                                     });
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -3093,13 +3136,57 @@ namespace DomainLockoutHelper
             string rootCause;
             string remediation;
 
-            bool isSharedOrKiosk = Regex.IsMatch(u.SamAccountName, "(?i)temp|guest|share|kiosk|contract|frontdesk") ||
-                                   Regex.IsMatch(callerStr, "(?i)shared|kiosk|frontdesk|conf|multi|guest|terminal|pool");
+            bool isSharedOrKiosk = Regex.IsMatch(u.SamAccountName, @"(?i)\b(temp|guest|share|shared|kiosk|contract|contractor|frontdesk)\b") ||
+                                   Regex.IsMatch(callerStr, @"(?i)\b(shared|kiosk|frontdesk|conf|multi|guest|terminal|pool)\b");
 
-            if (u.MustChangePasswordAtNextLogon)
+            // Check actual latest authentication failure event code for targeted recommendations
+            string latestFailCode = "";
+            if (u.Events != null)
+            {
+                foreach (var ev in u.Events)
+                {
+                    if ((ev.EventId == 4625 || ev.EventId == 4771 || ev.EventId == 4776) && !string.IsNullOrEmpty(ev.StatusOrCode))
+                    {
+                        latestFailCode = ev.StatusOrCode;
+                        break;
+                    }
+                }
+            }
+
+            if (u.MustChangePasswordAtNextLogon || latestFailCode.IndexOf("0xC0000224", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 rootCause = "[MUST CHANGE PASSWORD] User Must Change Password at Next Logon Active";
-                remediation = "* WHAT OCCURRED:\r\n  The account is flagged in Active Directory with 'User must change password at next logon'. Non-interactive authentications (corporate 802.1X Wi-Fi, background mobile sync, mapped network drives, scheduled tasks) cannot prompt for password changes and fail immediately, rapidly exceeding the lockout threshold.\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Click 'RESET USER PASSWORD' in this tool to set a known password, or have the user log in interactively on a domain workstation.\r\n  2. Click 'UNLOCK SELECTED USER'.";
+                remediation = "* WHAT OCCURRED:\r\n  The account is flagged in Active Directory with 'User must change password at next logon' (0xC0000224). Non-interactive authentications (corporate 802.1X Wi-Fi, background mobile sync, mapped network drives, scheduled tasks) cannot prompt for password changes and fail immediately, rapidly exceeding the lockout threshold.\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Click 'RESET USER PASSWORD' in this tool to set a known password, or have the user log in interactively on a domain workstation.\r\n  2. Click 'UNLOCK SELECTED USER'.";
+            }
+            else if (latestFailCode.IndexOf("0xC0000071", StringComparison.OrdinalIgnoreCase) >= 0 || latestFailCode.IndexOf("0x17", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rootCause = "[PASSWORD EXPIRED] Authentication Failed Due to Expired Password (0xC0000071 / 0x17)";
+                remediation = "* WHAT OCCURRED:\r\n  Active Directory rejected the logon because the user's password has expired. Background devices and services retrying the expired password can still lock the account.\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Reset the user's password (or have them update it via an interactive domain logon / self-service portal).\r\n  2. Click 'UNLOCK SELECTED USER' after the password is updated.\r\n  3. Update saved credentials on caller devices (" + (string.IsNullOrEmpty(callerStr) ? "see event timeline" : callerStr) + ").";
+            }
+            else if (latestFailCode.IndexOf("0xC0000193", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rootCause = "[ACCOUNT EXPIRED] Account Expiration Date Has Passed (0xC0000193)";
+                remediation = "* WHAT OCCURRED:\r\n  Security Event logs indicate the account's expiration date has passed (STATUS_ACCOUNT_EXPIRED / 0xC0000193).\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Verify with HR/management whether this account should remain active.\r\n  2. In Active Directory Users and Computers, update or clear the Account Expires date on the Account tab.\r\n  3. Unlock the account only if access is still authorized.";
+            }
+            else if (latestFailCode.IndexOf("0xC0000072", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rootCause = "[ACCOUNT DISABLED] Disabled Account Attempting Authentication (0xC0000072)";
+                remediation = "* WHAT OCCURRED:\r\n  Security logs report STATUS_ACCOUNT_DISABLED (0xC0000072). A device, service, or user is authenticating against a disabled account.\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Confirm whether the account should remain disabled.\r\n  2. Investigate caller device(s) to remove orphaned scheduled tasks, services, or cached credentials.";
+            }
+            else if (latestFailCode.IndexOf("0x25", StringComparison.OrdinalIgnoreCase) >= 0 || latestFailCode.IndexOf("0xC0000133", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rootCause = "[CLOCK SKEW] Kerberos Time Skew Too Great (0x25 / 0xC0000133)";
+                remediation = "* WHAT OCCURRED:\r\n  The clock difference between the caller device and Domain Controller exceeded Kerberos tolerance (typically 5 minutes).\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Check system time and NTP synchronization on caller device(s) and Domain Controllers.\r\n  2. Run 'w32tm /resync /force' from an elevated prompt on the affected workstation.";
+            }
+            else if (latestFailCode.IndexOf("0xC000006F", StringComparison.OrdinalIgnoreCase) >= 0 || latestFailCode.IndexOf("0xC0000070", StringComparison.OrdinalIgnoreCase) >= 0 || latestFailCode.IndexOf("0xC000015B", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rootCause = "[LOGON RESTRICTION] Policy Blocked Logon Hours, Workstation, or Logon Right";
+                remediation = "* WHAT OCCURRED:\r\n  The logon attempt failed due to an Active Directory logon restriction (0xC000006F Logon Hours, 0xC0000070 Workstation Restriction, or 0xC000015B Logon Type Not Granted).\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Review the user's Logon Hours and Log On To restrictions in ADUC.\r\n  2. Check Group Policy 'User Rights Assignment' if this occurred on a server or kiosk.";
+            }
+            else if (latestFailCode.IndexOf("0xC0000064", StringComparison.OrdinalIgnoreCase) >= 0 || Regex.IsMatch(latestFailCode, @"\b0x6\b"))
+            {
+                rootCause = "[UNKNOWN USER] Username Not Found in Active Directory (0xC0000064 / 0x6)";
+                remediation = "* WHAT OCCURRED:\r\n  An application or device attempted authentication with a username that does not exist (typo, renamed account, or old alias).\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Verify the exact sAMAccountName configured on the calling device or application.";
             }
             else if (isWifi)
             {
@@ -3674,7 +3761,14 @@ namespace DomainLockoutHelper
                                 }
                             }
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            adComputerInfo =
+                                "\r\n\r\n========================================================================================\r\n" +
+                                " ACTIVE DIRECTORY COMPUTER RECORD\r\n" +
+                                "========================================================================================\r\n" +
+                                "  AD Lookup Status           | Lookup failed: " + ex.Message;
+                        }
                     }
 
                     string associatedIpLine = "";
@@ -4563,7 +4657,7 @@ namespace DomainLockoutHelper
                         {
                             item.BackColor = _isDarkMode ? Color.FromArgb(127, 29, 29) : Color.FromArgb(254, 226, 226);
                             item.ForeColor = _isDarkMode ? Color.FromArgb(254, 226, 226) : Color.FromArgb(153, 27, 27);
-                            item.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+                            item.Font = _targetRowFont ?? _lvSessions.Font;
                         }
                         else if (s.QuerySource == "eventlog")
                         {
@@ -4631,6 +4725,23 @@ namespace DomainLockoutHelper
             }
         }
 
+        private void UpdateLogoffButtonState()
+        {
+            if (_selectedSession == null)
+            {
+                _btnLogoffUser.Enabled = false;
+                _btnLogoffUser.Text = "LOG OFF USER SESSION";
+                return;
+            }
+            bool isEventLogOnly = string.IsNullOrEmpty(_selectedSession.LiveHost) ||
+                                  string.Equals(_selectedSession.QuerySource, "eventlog", StringComparison.OrdinalIgnoreCase);
+            bool canLogoff = !isEventLogOnly &&
+                             IsValidSessionId(_selectedSession.SessionId) &&
+                             IsValidHostTarget(_selectedSession.LiveHost);
+            _btnLogoffUser.Enabled = canLogoff;
+            _btnLogoffUser.Text = string.Format("LOG OFF '{0}'", _selectedSession.UserName.ToUpper());
+        }
+
         private void LogoffUserClick(object sender, EventArgs e)
         {
             if (_selectedSession == null || string.IsNullOrEmpty(_selectedComputer)) return;
@@ -4643,14 +4754,14 @@ namespace DomainLockoutHelper
 
             if (string.IsNullOrEmpty(liveHost) || string.Equals(_selectedSession.QuerySource, "eventlog", StringComparison.OrdinalIgnoreCase))
             {
-                MessageBox.Show("This session came from Event Log history and cannot be directly logged off. Direct logoff requires a live quser/qwinsta session.",
+                MessageBox.Show(this, "This session came from Event Log history and cannot be directly logged off. Direct logoff requires a live quser/qwinsta session.",
                     "Logoff Unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             if (!IsValidSessionId(sessionId) || !IsValidHostTarget(liveHost))
             {
-                MessageBox.Show("Invalid live target host or session ID.", "Logoff Skipped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Invalid live target host or session ID.", "Logoff Skipped", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -4665,7 +4776,7 @@ namespace DomainLockoutHelper
                 "Are you sure you want to proceed?",
                 sessionUser, liveHost, sessionId, sessionState, sessionLogon ?? "");
 
-            DialogResult confirm = MessageBox.Show(confirmMsg, "CONFIRM REMOTE LOGOFF", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            DialogResult confirm = MessageBox.Show(this, confirmMsg, "CONFIRM REMOTE LOGOFF", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
             _btnLogoffUser.Enabled = false;
@@ -4678,9 +4789,9 @@ namespace DomainLockoutHelper
                 {
                     SafeBeginInvoke((Action)(() =>
                     {
-                        MessageBox.Show("Logoff aborted before execution.\r\n\r\n" + (verifyReason ?? "Session could not be verified."), "Session Verification Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(this, "Logoff aborted before execution.\r\n\r\n" + (verifyReason ?? "Session could not be verified."), "Session Verification Failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         _statusLabel.Text = "Logoff aborted: " + (verifyReason ?? "session changed.");
-                        _btnLogoffUser.Enabled = (_selectedSession != null && !string.IsNullOrEmpty(_selectedSession.LiveHost));
+                        UpdateLogoffButtonState();
                     }));
                     return;
                 }
@@ -4707,26 +4818,26 @@ namespace DomainLockoutHelper
                 {
                     if (err != null)
                     {
-                        MessageBox.Show("Failed to log off session: " + err, "Logoff Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        _btnLogoffUser.Enabled = (_selectedSession != null && !string.IsNullOrEmpty(_selectedSession.LiveHost));
+                        MessageBox.Show(this, "Failed to log off session: " + err, "Logoff Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        UpdateLogoffButtonState();
                         return;
                     }
                     if (timedOut)
                     {
-                        MessageBox.Show(string.Format("logoff.exe timed out after 15 seconds targeting {0}.", liveHost), "Logoff Timeout", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        _btnLogoffUser.Enabled = (_selectedSession != null && !string.IsNullOrEmpty(_selectedSession.LiveHost));
+                        MessageBox.Show(this, string.Format("logoff.exe timed out after 15 seconds targeting {0}.", liveHost), "Logoff Timeout", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        UpdateLogoffButtonState();
                         return;
                     }
                     if (exitCode == 0)
                     {
-                        MessageBox.Show(string.Format("User '{0}' (Session {1}) has been logged off from {2}.", sessionUser, sessionId, liveHost), "Logoff Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show(this, string.Format("User '{0}' (Session {1}) has been logged off from {2}.", sessionUser, sessionId, liveHost), "Logoff Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         QueryQUserAsync(_selectedComputer);
                     }
                     else
                     {
                         string detail = !string.IsNullOrWhiteSpace(stderr) ? ("\r\n\r\n" + stderr.Trim()) : "";
-                        MessageBox.Show(string.Format("logoff.exe returned exit code {0}.{1}", exitCode, detail), "Notice", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        _btnLogoffUser.Enabled = (_selectedSession != null && !string.IsNullOrEmpty(_selectedSession.LiveHost));
+                        MessageBox.Show(this, string.Format("logoff.exe returned exit code {0}.{1}", exitCode, detail), "Notice", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        UpdateLogoffButtonState();
                     }
                 }));
             });
@@ -4745,10 +4856,12 @@ namespace DomainLockoutHelper
             string unlockTarget = !string.IsNullOrEmpty(_pdcName) ? _pdcName : _domainName;
 
             DialogResult confirm = MessageBox.Show(
-                string.Format("Do you want to unlock the account '{0}' in Active Directory?\r\n\r\nThis clears the account lockout only. It does not change the password.", sam),
+                this,
+                string.Format("Do you want to unlock the account '{0}' on {1}?\r\n\r\nThis clears the account lockout only. It does not change the password.", sam, string.IsNullOrEmpty(unlockTarget) ? "Active Directory" : unlockTarget),
                 "Confirm Account Unlock",
                 MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2);
 
             if (confirm != DialogResult.Yes) return;
 
@@ -4779,10 +4892,12 @@ namespace DomainLockoutHelper
                         PopulateAccountLists(targetUser);
 
                         DialogResult pwdChoice = MessageBox.Show(
+                            this,
                             string.Format("The account '{0}' has been unlocked successfully in Active Directory.\r\n\r\nWould you also like to reset this user's password now?", sam),
                             "Account Unlocked - Reset Password?",
                             MessageBoxButtons.YesNo,
-                            MessageBoxIcon.Information);
+                            MessageBoxIcon.Information,
+                            MessageBoxDefaultButton.Button2);
 
                         if (pwdChoice == DialogResult.Yes)
                         {
@@ -4913,7 +5028,7 @@ namespace DomainLockoutHelper
                 "Are you absolutely sure you want to restart {0}?",
                 computer, activeCount);
 
-            DialogResult confirm = MessageBox.Show(warning, "CONFIRM REMOTE COMPUTER REBOOT", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            DialogResult confirm = MessageBox.Show(this, warning, "CONFIRM REMOTE COMPUTER REBOOT", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
             _btnRebootComputer.Enabled = false;
@@ -5062,6 +5177,16 @@ namespace DomainLockoutHelper
             string s = status.Trim();
             if (s.Equals("0xC000006A", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225578", StringComparison.OrdinalIgnoreCase))
                 return "0xC000006A (Bad Password)";
+            if (s.Equals("0xC0000064", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225572", StringComparison.OrdinalIgnoreCase))
+                return "0xC0000064 (Unknown User)";
+            if (s.Equals("0xC000006D", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225581", StringComparison.OrdinalIgnoreCase))
+                return "0xC000006D (Logon Failure / Bad User or Password)";
+            if (s.Equals("0xC000006E", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225582", StringComparison.OrdinalIgnoreCase))
+                return "0xC000006E (Account Restriction)";
+            if (s.Equals("0xC000006F", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225583", StringComparison.OrdinalIgnoreCase))
+                return "0xC000006F (Outside Logon Hours)";
+            if (s.Equals("0xC0000070", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225584", StringComparison.OrdinalIgnoreCase))
+                return "0xC0000070 (Workstation Restriction)";
             if (s.Equals("0xC0000234", StringComparison.OrdinalIgnoreCase) || s.Equals("3221226036", StringComparison.OrdinalIgnoreCase))
                 return "0xC0000234 (Account Locked Out)";
             if (s.Equals("0xC0000072", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225586", StringComparison.OrdinalIgnoreCase))
@@ -5072,10 +5197,22 @@ namespace DomainLockoutHelper
                 return "0xC0000071 (Password Expired)";
             if (s.Equals("0xC0000224", StringComparison.OrdinalIgnoreCase) || s.Equals("3221226020", StringComparison.OrdinalIgnoreCase))
                 return "0xC0000224 (User Must Change Password)";
+            if (s.Equals("0xC0000133", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225779", StringComparison.OrdinalIgnoreCase))
+                return "0xC0000133 (Clock Skew Too Great)";
+            if (s.Equals("0xC000015B", StringComparison.OrdinalIgnoreCase) || s.Equals("3221225819", StringComparison.OrdinalIgnoreCase))
+                return "0xC000015B (Logon Type Not Granted)";
             if (s.Equals("0x18", StringComparison.OrdinalIgnoreCase) || s.Equals("24", StringComparison.OrdinalIgnoreCase))
                 return "0x18 (Bad Password / Pre-Auth Failed)";
             if (s.Equals("0x12", StringComparison.OrdinalIgnoreCase) || s.Equals("18", StringComparison.OrdinalIgnoreCase))
-                return "0x12 (Account Locked)";
+                return "0x12 (Account Locked / Disabled / Expired)";
+            if (s.Equals("0x19", StringComparison.OrdinalIgnoreCase) || s.Equals("25", StringComparison.OrdinalIgnoreCase))
+                return "0x19 (Kerberos Pre-Auth Required)";
+            if (s.Equals("0x25", StringComparison.OrdinalIgnoreCase) || s.Equals("37", StringComparison.OrdinalIgnoreCase))
+                return "0x25 (Kerberos Clock Skew Too Great)";
+            if (s.Equals("0x6", StringComparison.OrdinalIgnoreCase) || s.Equals("6", StringComparison.OrdinalIgnoreCase))
+                return "0x6 (Kerberos Client Not Found)";
+            if (s.Equals("0xC", StringComparison.OrdinalIgnoreCase) || s.Equals("12", StringComparison.OrdinalIgnoreCase))
+                return "0xC (Policy / Logon Hours / Workstation Restriction)";
             if (s.Equals("0x0", StringComparison.OrdinalIgnoreCase) || s.Equals("0", StringComparison.OrdinalIgnoreCase))
                 return "0x0 (Validation Success)";
             if (s.Equals("0x17", StringComparison.OrdinalIgnoreCase) || s.Equals("23", StringComparison.OrdinalIgnoreCase))
@@ -5748,6 +5885,15 @@ namespace DomainLockoutHelper
         {
             if (_canAutoInstall && !string.IsNullOrEmpty(_downloadUrl) && (!string.IsNullOrEmpty(_expectedSha256) || !string.IsNullOrEmpty(_checksumFileUrl)))
             {
+                string repo = _txtRepo.Text.Trim();
+                DialogResult confirm = MessageBox.Show(
+                    this,
+                    string.Format("Download, verify SHA-256 checksum, replace this executable, and restart?\r\n\r\nSource Repository: {0}", repo),
+                    "Confirm Application Update",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2);
+                if (confirm != DialogResult.Yes) return;
                 StartVerifiedBinaryUpdate();
             }
             else
@@ -6041,8 +6187,10 @@ namespace DomainLockoutHelper
         {
             try
             {
-                string c1 = Regex.Replace(v1, @"[^\d\.]", "").Trim('.');
-                string c2 = Regex.Replace(v2, @"[^\d\.]", "").Trim('.');
+                string c1 = Regex.Replace(v1 ?? "", @"[^\d\.]", "").Trim('.');
+                string c2 = Regex.Replace(v2 ?? "", @"[^\d\.]", "").Trim('.');
+                if (!string.IsNullOrEmpty(c1) && c1.IndexOf('.') < 0) c1 += ".0";
+                if (!string.IsNullOrEmpty(c2) && c2.IndexOf('.') < 0) c2 += ".0";
                 Version ver1 = new Version(c1);
                 Version ver2 = new Version(c2);
                 return ver1.CompareTo(ver2);

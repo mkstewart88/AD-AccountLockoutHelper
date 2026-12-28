@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Edition-Aware GitHub Updater:** `AccountLockoutHelper.exe` filters out `*MultiDomain*.exe` assets and only auto-installs SHA-256 verified release `.exe` binaries via atomic rename swap (falling back to opening the release page; no on-host `csc.exe` compilation). `AccountLockoutHelper-MultiDomain.exe` tracks `*MultiDomain*.exe` assets.
 - **Aligned Version Metadata:** Synchronized `VERSION`, `app.manifest`, `Program-Code.cs`, and `Program-Code-MultiDomain.cs` to `1.3.0`.
 
+### Hardening & Bug Fixes (Both Editions)
+- **Build Manifest Alignment:** Added `/win32manifest:"%~dp0app.manifest"` to `Build-MultiDomain.cmd` so both editions embed the same `asInvoker` + Windows 10/11 / Server 2016–2025 manifest.
+- **Event Code Decoding & Recommendations:** Expanded `DecodeSubStatus` with `0xC0000064`, `0xC000006D`, `0xC000006E`, `0xC000006F`, `0xC0000070`, `0xC0000133`, `0xC000015B`, `0x6`, `0xC`, `0x19`, and `0x25`; prioritized targeted forensic event queries (`4740, 4625, 4771, 4767, 4724` before high-volume `4776, 4624`); and updated `RenderAccountDetails` (Standard Edition) to generate remediation guidance from actual failure sub-status codes.
+- **PTR & Session Safety (Standard Edition):** Re-renders `[3] CALLER COMPUTERS` and refreshes selection when async PTR resolution resolves an IP to a hostname; added `UpdateLogoffButtonState()` enforcing all session/host guards on error/timeout/abort paths; cached and disposed `_targetRowFont`; surfaced AD computer lookup errors instead of swallowing them; normalized single-component versions in `CompareVersions`.
+- **Vault, Circuit Breaker & Updater Hardening (Multi-Domain Edition):** Implemented atomic temp-file + `Flush(true)` + `File.Replace` writes in `LocalSecretHelper.WriteTextAtomically`; enforced sequential first-DC probing before parallel fan-out when `auth.LoadedFromVault` is true; added a 15-second per-DC wall-clock cap; enforced `MasterVaultMeta.Enabled` inside `SaveProfileCredentialVault`; switched `QueryGitHubLatestRelease` from regexes to `MiniJson.Deserialize`; enabled TLS 1.2 + TLS 1.3; fixed `IsSameWindowsUser` on non-domain hosts; removed dead `DEMO MODE` logoff branch; fixed blank `4776` status defaulting to bad password; switched `csc.exe` updater capture to async stream readers with rollback on swap failure.
+- **Safe-Default Confirmation Prompts:** Added `MessageBoxDefaultButton.Button2` (`No`) and owner references across Unlock, post-unlock Password Reset prompt, Logoff, Reboot, Delete Profile, Purge Vault, Startup Gate Reset Saved Credentials, and added explicit confirmation prompts before installing updates.
+
 ---
 
 ## [1.2.4] - 2026-12-07
