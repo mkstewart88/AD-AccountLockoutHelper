@@ -55,11 +55,11 @@ Choose the edition that matches how and where you administer Active Directory:
 
 - **Targeted Forensic Deep Dive (Events 4625, 4771, 4624, 4740, 4776, 4767, 4724):**
   - **Overcoming Masked Caller Devices:** During NTLM, RDP, or proxy authentications, Event 4740 often records the Domain Controller itself as the caller. When a user is selected, the tool automatically queries Event 4625 (Logon Failure), Event 4771 (Kerberos Pre-Auth Failure), Event 4776 (NTLM Validation), and Event 4624 (Logon Success) scoped specifically to that account.
-  - **Dual-Box UI Isolation (Caller Computers vs. Notable Client IPs):** Keeps physical Windows workstations separate from network infrastructure IP addresses (e.g., servers, firewalls, RADIUS proxies, and network appliances).
-  - **Asynchronous Reverse DNS (PTR) Resolution:** Automatically resolves client IP addresses to hostnames in the background and renders inline mappings (e.g., `10.1.20.45 -> WKSTN-042.corp.contoso.com`).
-  - **Intelligent Machine Deduplication:** Automatically filters out IP addresses whose resolved hostnames match workstations already listed in Caller Computers, eliminating redundant entries for the same machine.
+  - **Caller Computers & Client IPs UI:** **Edition 1 (`Program-Code.cs`)** displays hostnames and client IPs together in one unified **Caller Computers & Client IPs** list box; **Edition 2 (`Program-Code-MultiDomain.cs`)** keeps them in separate **Caller Computers** and **Notable Client IPs** boxes. Both use the same hostname/IP collection, reverse DNS, and deduplication logic.
+  - **Asynchronous Reverse DNS (PTR) Resolution:** Automatically resolves client IP addresses to hostnames in the background and renders inline mappings (e.g., `10.1.20.45 -> WKSTN-042.corp.contoso.com`), automatically refreshing the selected IP's detail/session query once resolved.
+  - **Intelligent Machine Deduplication:** Automatically filters out IP addresses whose resolved hostnames match workstations already listed in Caller Computers, merging their IPs inline (`WORKSTATION (10.x.x.x)`) and combining event counts.
   - **Targeted Active Directory Computer Object Inspection:** Directly inspects single AD computer objects (`(&(objectCategory=computer)(sAMAccountName=SHORTNAME$))`) to report Operating System, version, OU location, and classification (Windows Server vs. Windows Workstation vs. Non-domain Linux, Chromebook, or mobile device).
-  - **EDR & MDR Safe Scoped Execution:** Never conducts massive, domain-wide event queries that can trigger Managed Detection and Response (MDR/EDR) alarms (such as Arctic Wolf, SentinelOne, CrowdStrike, or Microsoft Defender). Queries are targeted strictly to the investigated user and bounded to the recent 7 days.
+  - **EDR & MDR Safe Scoped Execution:** Never conducts massive, domain-wide event queries that can trigger Managed Detection and Response (MDR/EDR) alarms (such as Arctic Wolf, SentinelOne, CrowdStrike, or Microsoft Defender). Queries are targeted strictly to the investigated user and bounded to the selected lookback window (default 7 days; configurable `24 Hours` / `7 Days` / `30 Days` / `90 Days`, with Event `4624` capped at 24 hours).
 
 - **Enterprise 802.1X Wi-Fi & NPS / RADIUS Proxy Playbook:**
   - Detects when caller devices point to an authentication proxy (such as Microsoft Network Policy Server / NPS).
@@ -113,9 +113,9 @@ Choose the edition that matches how and where you administer Active Directory:
   - Includes a global Dark Mode theme toggle designed for server rooms and data centers.
 
 - **Privacy-First Architecture:**
-  - Designed for secure environments: Runs entirely offline on the administrator's local machine. 
-  - Runs locally on the administrator's machine with zero telemetry and zero unauthorized data transmission. Optional saved credentials are never written in plaintext—they are encrypted locally via Windows DPAPI (`DataProtectionScope.CurrentUser`) with optional PBKDF2 Master Passphrase key binding.
-  - Deterministic operation based strictly on local Active Directory Service Interfaces and Windows Security Event Logs.
+  - Runs locally on the administrator's machine with zero telemetry and zero unauthorized data transmission. The only outbound internet request is the optional GitHub release check (`api.github.com` / `raw.githubusercontent.com` over TLS 1.2/1.3) or opening the repository in your browser.
+  - In the Multi-Domain Edition, optional saved credentials are never written in plaintext—they are encrypted locally via Windows DPAPI (`DataProtectionScope.CurrentUser`) with optional 100,000-iteration PBKDF2 Master Passphrase key binding. (The Domain-Joined Zero-EDR Edition saves no credentials at all—only `DarkMode` and `LastGitHubRepo`.)
+  - Deterministic operation based strictly on Active Directory Service Interfaces and Windows Security Event Logs.
 
 ---
 
@@ -136,7 +136,7 @@ Choose the edition that matches how and where you administer Active Directory:
 | **`Build-Executable.cmd`** | Compiles `Program-Code.cs` (with `app.manifest`) into `AccountLockoutHelper.exe` (**Domain-Joined Zero-EDR Edition**) using built-in `csc.exe`. |
 | **`Program-Code.cs`** | Pure C# source for the Domain-Joined Zero-EDR Edition (Integrated Windows Auth only; no multi-domain or saved credential code). |
 | **`app.manifest`** | Application manifest (`asInvoker`, `1.3.0.0`, Windows 10/11 / Server 2016–2025 compatibility). |
-| **`Build-MultiDomain.cmd`** | Compiles `Program-Code-MultiDomain.cs` into `AccountLockoutHelper-MultiDomain.exe` (**Multi-Domain & Credential-Vault Edition**). |
+| **`Build-MultiDomain.cmd`** | Compiles `Program-Code-MultiDomain.cs` (with `app.manifest`) into `AccountLockoutHelper-MultiDomain.exe` (**Multi-Domain & Credential-Vault Edition**). |
 | **`Program-Code-MultiDomain.cs`** | C# source for the Multi-Domain Edition (Saved Profiles, DPAPI/PBKDF2 vaults, `WNetAddConnection2W`). |
 
 ---
@@ -178,7 +178,12 @@ A standard LDAP query for `(lockoutTime>=1)` will return hundreds of unlocked us
 4. If a user is not actively locked and has **0 recent lockout events**, they are excluded from the investigation lists.
 
 ### Security Event IDs Monitored
-- **Event ID 4740 (Security Log):** A user account was locked out (captures `TargetUserName`, `CallerComputerName`, domain controller name, and exact event timestamp). Focuses strictly on Event 4740 to prevent EDR/SentinelOne false positives and ensure 100% reliable execution across all domain environments.
+- **Initial discovery scan (bounded 4-thread parallel across discovered DCs, newest-first):**
+  - **Event ID `4740`:** Account locked out (captures `TargetUserName`, caller computer, DC, and timestamp).
+  - **Event ID `4767`:** Account unlocked (captures who unlocked it, DC, and timestamp).
+- **Targeted per-user deep dive (two-pass prioritized, bounded to the selected lookback window):**
+  - **Pass 1 (cap 50/DC):** `4740` (Lockout), `4625` (Logon Failure), `4771` (Kerberos Pre-Auth Failure), `4767` (Unlock), and `4724` (Admin Password Reset).
+  - **Pass 2 (cap 25/DC):** `4776` (NTLM Credential Validation) and `4624` (Logon Success, capped at 24 hours).
 
 ### Permissions Required
 - **Domain Administrators** OR
@@ -186,7 +191,7 @@ A standard LDAP query for `(lockoutTime>=1)` will return hundreds of unlocked us
   - Read permissions on Active Directory user and computer objects.
   - Read permissions on Domain Controller `Security` Event Logs (`Event Log Readers` built-in domain group).
   - Reset Password / Lockout permissions on targeted Organizational Units (OUs).
-  - RPC access (`TCP 135` and dynamic RPC ports) for remote `quser` and `shutdown.exe /m`.
+  - RPC / SMB access (`TCP 135`, dynamic RPC ports, and `TCP 445` as needed) for remote `quser`/`qwinsta`/`logoff`, Event Log fallback, and `shutdown.exe /m`.
 
 ---
 
@@ -205,7 +210,7 @@ A standard LDAP query for `(lockoutTime>=1)` will return hundreds of unlocked us
 ### Scenario 2: Stale Session on Multi-User Workstation
 **Root Cause:** A user session was left active or disconnected on a shared computer. Background tasks continue attempting authentication with expired credentials.
 **Remediation Steps:**
-1. Under **Caller Computers**, select the identified workstation.
+1. Under **Caller Computers & Client IPs** (or **Caller Computers** in the Multi-Domain Edition), select the identified workstation.
 2. Under **Current Sessions (QUSER)**, select the user's active or disconnected session.
 3. Click **Log Off User Session** (or **Reboot PC** if the host is unresponsive).
 4. Unlock the account once the session terminates.

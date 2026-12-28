@@ -62,12 +62,13 @@ BUILT-IN FORENSIC CAPABILITIES (BOTH EDITIONS):
 * Smoking-Gun Diagnosis Engine ([CONFIRMED STALE CREDENTIALS])
 * Account Unlock Accountability (Event 4767 & FGPP / PSO auto-unlock)
 * Enterprise 802.1X Wi-Fi / NPS RADIUS Troubleshooting Playbook
-* Multi-Event Targeted Forensics (Events 4625, 4771, 4624, 4740, 4776, 4767, 4724)
-  with prioritized caps & event-code-driven remediation recommendations
+* Multi-Event Targeted Forensics (Events 4625, 4771, 4624 [24h cap], 4740,
+  4776, 4767, 4724) with prioritized caps & code-driven recommendations
 * Safe-Default Confirmation Prompts (No / Cancel) for all user, session,
   computer, profile, vault, and update actions
 * Atomic Vault Writes & Sequential-First-DC 1-Strike Guard (Multi-Domain Edition)
-* Dual-Box Caller Computers & Notable Client IPs Separation with Reverse DNS
+* Unified Caller Computers & Client IPs (Standard) / Dual-Box (Multi-Domain)
+  with Background Reverse DNS PTR Resolution & Hostname Deduplication
 * Targeted Active Directory Computer Object Inspection
 * Caller Host ICMP Ping & DNS Resolution
 * Remote Session Enumeration (QUSER / QWINSTA / LSM EventLog), Logoff & Reboot

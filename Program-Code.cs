@@ -2642,6 +2642,11 @@ namespace DomainLockoutHelper
                         if (renderSeq != _callerRenderSeq)
                             return;
 
+                        // Snapshot selection state BEFORE mutating item.ResolvedHostname in place
+                        CallerComputerItem selComp = _lstCallerComputers.SelectedItem as CallerComputerItem;
+                        string selCompName = selComp != null ? selComp.ComputerName : null;
+                        string selPrevResolved = selComp != null ? selComp.ResolvedHostname : null;
+
                         List<CallerComputerItem> filteredIpItems = new List<CallerComputerItem>();
                         HashSet<string> seenResolvedShortHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -2703,9 +2708,6 @@ namespace DomainLockoutHelper
                         _suppressComputerSelection = true;
                         try
                         {
-                            CallerComputerItem selComp = _lstCallerComputers.SelectedItem as CallerComputerItem;
-                            string selCompName = selComp != null ? selComp.ComputerName : null;
-                            string selPrevResolved = selComp != null ? selComp.ResolvedHostname : null;
                             _lstCallerComputers.BeginUpdate();
                             _lstCallerComputers.Items.Clear();
                             int restoreIdx = -1;
@@ -2723,7 +2725,9 @@ namespace DomainLockoutHelper
                                 if (selCompName != null && string.Equals(item.ComputerName, selCompName, StringComparison.OrdinalIgnoreCase))
                                 {
                                     restoreIdx = idx;
-                                    if (string.IsNullOrEmpty(selPrevResolved) && !string.IsNullOrEmpty(item.ResolvedHostname))
+                                    bool wasUnresolved = string.IsNullOrEmpty(selPrevResolved) || selPrevResolved.StartsWith("(");
+                                    bool nowResolved = !string.IsNullOrEmpty(item.ResolvedHostname) && !item.ResolvedHostname.StartsWith("(");
+                                    if (wasUnresolved && nowResolved)
                                         selectedChangedToResolved = true;
                                 }
                                 idx++;
@@ -2741,7 +2745,7 @@ namespace DomainLockoutHelper
                         {
                             updatedCombinedKeys.Add(item.ComputerName);
                         }
-                        if (_selectedUser != null && _selectedUser.SamAccountName == user.SamAccountName)
+                        if (_selectedUser != null && string.Equals(_selectedUser.SamAccountName, user.SamAccountName, StringComparison.OrdinalIgnoreCase))
                         {
                             RenderAccountDetails(user, updatedCombinedKeys);
                         }
@@ -3173,7 +3177,7 @@ namespace DomainLockoutHelper
                 rootCause = "[ACCOUNT DISABLED] Disabled Account Attempting Authentication (0xC0000072)";
                 remediation = "* WHAT OCCURRED:\r\n  Security logs report STATUS_ACCOUNT_DISABLED (0xC0000072). A device, service, or user is authenticating against a disabled account.\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Confirm whether the account should remain disabled.\r\n  2. Investigate caller device(s) to remove orphaned scheduled tasks, services, or cached credentials.";
             }
-            else if (latestFailCode.IndexOf("0x25", StringComparison.OrdinalIgnoreCase) >= 0 || latestFailCode.IndexOf("0xC0000133", StringComparison.OrdinalIgnoreCase) >= 0)
+            else if (Regex.IsMatch(latestFailCode, @"\b0x25\b", RegexOptions.IgnoreCase) || latestFailCode.IndexOf("0xC0000133", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 rootCause = "[CLOCK SKEW] Kerberos Time Skew Too Great (0x25 / 0xC0000133)";
                 remediation = "* WHAT OCCURRED:\r\n  The clock difference between the caller device and Domain Controller exceeded Kerberos tolerance (typically 5 minutes).\r\n\r\n* REMEDIATION ACTION PLAN:\r\n  1. Check system time and NTP synchronization on caller device(s) and Domain Controllers.\r\n  2. Run 'w32tm /resync /force' from an elevated prompt on the affected workstation.";

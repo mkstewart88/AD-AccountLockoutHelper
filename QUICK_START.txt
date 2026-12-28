@@ -40,9 +40,10 @@ FORENSIC CAPABILITIES (BOTH EDITIONS):
 1. Domain Lockout & Password Policy Auto-Discovery
 2. Deep User Security Attributes & FGPP/PSO Auto-Unlock Detection
 3. Smoking-Gun [CONFIRMED STALE CREDENTIALS] Correlation (72h pwdLastSet)
-4. Targeted Multi-DC Event Forensics (4740, 4771, 4625, 4776, 4767, 4724, 4624)
-   with prioritized caps & code-driven recommendations
-5. Dual-Box Caller Computers & Notable Client IPs with Reverse DNS PTR
+4. Targeted Multi-DC Event Forensics (4740, 4771, 4625, 4776, 4767, 4724,
+   and 4624 [24h cap]) with prioritized caps & code-driven recommendations
+5. Unified (Standard) / Dual-Box (Multi-Domain) Caller Computers & Client IPs
+   with Reverse DNS PTR & Hostname Deduplication
 6. AD Computer Inspection + ICMP Ping + DNS Resolution
 7. Remote Session Lookup (QUSER / QWINSTA / LSM EventLog), Logoff & Reboot
 8. One-Click Domain-Wide Account Unlock & Password Reset
