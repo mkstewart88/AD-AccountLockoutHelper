@@ -7,32 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.3.0] - 2026-12-23
+## [1.3.0] - 2026-12-28
 
-### Split Architecture: Two Purpose-Built Editions
-- **Edition 1 — Domain-Joined Zero-EDR Edition (`Program-Code.cs` -> `Build-Executable.cmd` -> `AccountLockoutHelper.exe`):**
-  - Strictly for **domain-joined** Windows workstations and servers using **Integrated Windows Authentication** only — zero multi-domain profiles, zero saved domain/username settings, zero `Switch Domain / Auth` button or `DomainCredentialsDialog`, zero `SecureString`, and zero `runas /netonly` workflows.
-  - Strictly **zero P/Invoke (`DllImport`), zero DPAPI (`ProtectedData`), zero PBKDF2 (`Rfc2898DeriveBytes`), zero `System.Security.dll`, and zero on-host `csc.exe` self-compilation** to minimize SentinelOne / MDR / EDR alerts.
+### Removed
+- **Retired Multi-Domain Edition:** Completely removed `Program-Code-MultiDomain.cs`, `Build-MultiDomain.cmd`, saved credential vaults, profile switching, `mpr.dll` `IPC$` P/Invoke code, and all multi-domain documentation references after confirming the standalone domain-joined executable runs cleanly without triggering EDR.
+
+### Added
+- **Manual-Only GitHub Actions Release Build (`.github/workflows/build-release.yml`):** Added a `workflow_dispatch`-only workflow (zero automatic runs on push, pull request, or schedule) that compiles `AccountLockoutHelper.exe` with built-in Windows `csc.exe` and `app.manifest`, verifies the PE header and SHA-256 hash, and uploads `AccountLockoutHelper.exe` plus `SHA256SUMS.txt` to **Releases** and workflow artifacts.
+
+### Changed
+- **Single-Target Streamlined Architecture (`Program-Code.cs` -> `Build-Executable.cmd` -> `AccountLockoutHelper.exe`):**
+  - Strictly for **domain-joined** Windows workstations and servers using **Integrated Windows Authentication** only — zero saved domain/username settings, zero `SecureString`, zero P/Invoke (`DllImport`), zero `System.Security.dll`, and zero on-host `csc.exe` self-compilation.
   - Embeds `app.manifest` (`asInvoker`, version `1.3.0.0`, Windows 10/11 / Server 2016–2025 compatibility) via `/win32manifest:"%~dp0app.manifest"`.
   - Streamlined 4-button header toolbar: `[v1.3.0 / Update Available]` -> `[GitHub Octocat]` -> `[Dark Mode]` -> `[Refresh Forensics (F5)]`.
   - Persists only UI preferences (`DarkMode` and `LastGitHubRepo`) in `HKCU\Software\AccountLockoutHelper` (with `settings.ini` fallback).
-  - Includes full v1.2.4/v1.3.0 upgrades: 7-day default lookback window (`24h` / `7d` / `30d` / `90d`), bounded 4-thread parallel DC scans, `ReadEvent` timeouts, account search filter, persisted Dark Mode, LDAP `Secure | Signing | Sealing` with `ReferralChasingOption.None`, 25-account batched historical LDAP queries, single-pass XML event parsing, bounded-timeout DNS/PTR cache with DC IP pre-mapping, column-aware `quser`/`qwinsta` parsing, read-only TerminalServices LSM Event Log fallback, live session re-verification before logoff, safe `No` confirmation defaults, double-reset guard in `ResetPasswordForAccount`, `DomainPolicyInfo`, `badpasswordtime`, `SafeBeginInvoke`, fail-closed `FormatXPathLiteral`, and stale update file cleanup.
-- **Edition 2 — Multi-Domain & Credential-Vault Edition (`Program-Code-MultiDomain.cs` -> `Build-MultiDomain.cmd` -> `AccountLockoutHelper-MultiDomain.exe`):**
-  - Built for **non-domain-joined workstations, support laptops, jump boxes, and multi-domain/multi-forest administrators** who need saved encrypted domain profiles.
-  - Uses Windows `ProtectedData` credential vaults, optional 100,000-iteration PBKDF2 `Master Passphrase` lock, startup network domain auto-detection, the 1-Strike Credential Safety Guard, and `mpr.dll` (`WNetAddConnection2W` / `WNetCancelConnection2W`) for authenticated `IPC$` connections. (`CreateProcessWithLogonW` and pipe P/Invokes were removed to reduce EDR static detection.)
-  - *Tradeoff Note:* Because this edition uses `mpr.dll` network-share P/Invoke plus `ProtectedData`/PBKDF2 credential vaults, strict enterprise EDR sensors may flag it. Use Edition 1 on monitored endpoints.
+  - **7-Day Default Lookback Window:** Default Security Log scan lookback window (`_scanWindowDays`) is `7 Days` (`24 Hours`, `7 Days`, `30 Days`, `90 Days`) for faster multi-DC log collection out of the box.
+  - **Verified GitHub Updater:** Only auto-installs SHA-256 verified `AccountLockoutHelper.exe` release binaries via atomic rename swap (falling back to opening the release page; no on-host `csc.exe` compilation).
+  - **Aligned Version Metadata:** Synchronized `VERSION`, `app.manifest`, and `Program-Code.cs` to `1.3.0`.
 
-### Changed (Both Editions)
-- **7-Day Default Lookback Window:** Default Security Log scan lookback window (`_scanWindowDays`) is `7 Days` (`24 Hours`, `7 Days`, `30 Days`, `90 Days`) for faster multi-DC log collection out of the box.
-- **Edition-Aware GitHub Updater:** `AccountLockoutHelper.exe` filters out `*MultiDomain*.exe` assets and only auto-installs SHA-256 verified release `.exe` binaries via atomic rename swap (falling back to opening the release page; no on-host `csc.exe` compilation). `AccountLockoutHelper-MultiDomain.exe` tracks `*MultiDomain*.exe` assets.
-- **Aligned Version Metadata:** Synchronized `VERSION`, `app.manifest`, `Program-Code.cs`, and `Program-Code-MultiDomain.cs` to `1.3.0`.
-
-### Hardening & Bug Fixes (Both Editions)
-- **Build Manifest Alignment:** Added `/win32manifest:"%~dp0app.manifest"` to `Build-MultiDomain.cmd` so both editions embed the same `asInvoker` + Windows 10/11 / Server 2016–2025 manifest.
-- **Event Code Decoding & Recommendations:** Expanded `DecodeSubStatus` with `0xC0000064`, `0xC000006D`, `0xC000006E`, `0xC000006F`, `0xC0000070`, `0xC0000133`, `0xC000015B`, `0x6`, `0xC`, `0x19`, and `0x25`; prioritized targeted forensic event queries (`4740, 4625, 4771, 4767, 4724` before high-volume `4776, 4624`); and updated `RenderAccountDetails` (Standard Edition) to generate remediation guidance from actual failure sub-status codes.
-- **Unified List, PTR & Session Safety (Standard Edition):** Merged Caller Computers and Notable Client IPs into one unified **Caller Computers & Client IPs** list box (keeping identical hostname/IP discovery, reverse DNS, and deduplication); snapshots prior selection state before mutating `ResolvedHostname` so async PTR completion properly refreshes `[3] CALLER COMPUTERS` and the selected IP's detail/session query only when a real hostname resolves; tightened `0x25` failure-code matching with word boundaries (`\b0x25\b`); used case-insensitive `SamAccountName` comparison; added `UpdateLogoffButtonState()` enforcing all session/host guards on error/timeout/abort paths; cached and disposed `_targetRowFont`; surfaced AD computer lookup errors instead of swallowing them; normalized single-component versions in `CompareVersions`.
-- **Vault, Circuit Breaker & Updater Hardening (Multi-Domain Edition):** Implemented atomic temp-file + `Flush(true)` + `File.Replace` writes in `LocalSecretHelper.WriteTextAtomically`; enforced sequential first-DC probing before parallel fan-out when `auth.LoadedFromVault` is true; added a 15-second per-DC wall-clock cap; enforced `MasterVaultMeta.Enabled` inside `SaveProfileCredentialVault`; switched `QueryGitHubLatestRelease` from regexes to `MiniJson.Deserialize`; enabled TLS 1.2 + TLS 1.3; fixed `IsSameWindowsUser` on non-domain hosts; removed dead `DEMO MODE` logoff branch; fixed blank `4776` status defaulting to bad password; switched `csc.exe` updater capture to async stream readers with rollback on swap failure.
-- **Safe-Default Confirmation Prompts:** Added `MessageBoxDefaultButton.Button2` (`No`) and owner references across Unlock, post-unlock Password Reset prompt, Logoff, Reboot, Delete Profile, Purge Vault, Startup Gate Reset Saved Credentials, and added explicit confirmation prompts before installing updates.
+### Hardening & Bug Fixes
+- **Event Code Decoding & Recommendations:** Expanded `DecodeSubStatus` with `0xC0000064`, `0xC000006D`, `0xC000006E`, `0xC000006F`, `0xC0000070`, `0xC0000133`, `0xC000015B`, `0x6`, `0xC`, `0x19`, and `0x25`; prioritized targeted forensic event queries (`4740, 4625, 4771, 4767, 4724` before high-volume `4776, 4624`); and updated `RenderAccountDetails` to generate remediation guidance from actual failure sub-status codes.
+- **Unified List, PTR & Session Safety:** Merged Caller Computers and Notable Client IPs into one unified **Caller Computers & Client IPs** list box (keeping identical hostname/IP discovery, reverse DNS, and deduplication); snapshots prior selection state before mutating `ResolvedHostname` so async PTR completion properly refreshes `[3] CALLER COMPUTERS` and the selected IP's detail/session query only when a real hostname resolves; tightened `0x25` failure-code matching with word boundaries (`\b0x25\b`); used case-insensitive `SamAccountName` comparison; added `UpdateLogoffButtonState()` enforcing all session/host guards on error/timeout/abort paths; cached and disposed `_targetRowFont`; surfaced AD computer lookup errors instead of swallowing them; normalized single-component versions in `CompareVersions`.
+- **Safe-Default Confirmation Prompts:** Added `MessageBoxDefaultButton.Button2` (`No`) and owner references across Unlock, post-unlock Password Reset prompt, Logoff, Reboot, and explicit confirmation prompts before installing updates.
+- **Additional v1.3.0 Reliability Upgrades:** Bounded 4-thread parallel DC scans, `ReadEvent` timeouts, account search filter, persisted Dark Mode, LDAP `Secure | Signing | Sealing` with `ReferralChasingOption.None`, 25-account batched historical LDAP queries, single-pass XML event parsing, bounded-timeout DNS/PTR cache with DC IP pre-mapping, column-aware `quser`/`qwinsta` parsing, read-only TerminalServices LSM Event Log fallback, live session re-verification before logoff, double-reset guard in `ResetPasswordForAccount`, `DomainPolicyInfo`, `badpasswordtime`, `SafeBeginInvoke`, fail-closed `FormatXPathLiteral`, and stale update file cleanup.
 
 ---
 

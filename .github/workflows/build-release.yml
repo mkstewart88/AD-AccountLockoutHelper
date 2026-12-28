@@ -4,17 +4,8 @@ name: Build & Publish Release (Manual)
 on:
   workflow_dispatch:
     inputs:
-      edition:
-        description: "Which edition(s) to compile"
-        type: choice
-        required: true
-        default: both
-        options:
-          - both
-          - standard
-          - multidomain
       publish_release:
-        description: "Upload compiled .exe file(s) and SHA256SUMS.txt to GitHub Releases"
+        description: "Upload AccountLockoutHelper.exe and SHA256SUMS.txt to GitHub Releases"
         type: boolean
         required: true
         default: true
@@ -34,7 +25,7 @@ permissions:
 
 jobs:
   build:
-    name: Compile Windows Executable(s)
+    name: Compile AccountLockoutHelper.exe
     runs-on: windows-latest
 
     steps:
@@ -67,10 +58,8 @@ jobs:
           Write-Host "Resolved version: $version"
           Write-Host "Resolved tag: $tag"
 
-      - name: Compile selected edition(s) with csc.exe
+      - name: Compile AccountLockoutHelper.exe with csc.exe
         shell: pwsh
-        env:
-          EDITION: ${{ github.event.inputs.edition }}
         run: |
           $cscCandidates = @(
             "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
@@ -85,80 +74,57 @@ jobs:
           $outDir = Join-Path $PWD "release-out"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          function Build-And-Verify {
-            param (
-              [string]$SourceFile,
-              [string]$OutputName,
-              [string[]]$References
-            )
-            $outPath = Join-Path $outDir $OutputName
-            $cscArgs = @(
-              "/nologo",
-              "/target:winexe",
-              "/platform:anycpu",
-              "/optimize+",
-              "/win32manifest:app.manifest",
-              "/out:$outPath"
-            )
-            foreach ($r in $References) {
-              $cscArgs += "/r:$r"
-            }
-            $cscArgs += $SourceFile
-
-            Write-Host "Compiling $SourceFile -> $OutputName ..."
-            & $csc @cscArgs | Out-Host
-            if ($LASTEXITCODE -ne 0) {
-              throw "Compilation failed for $SourceFile with exit code $LASTEXITCODE."
-            }
-
-            $fileInfo = Get-Item -Path $outPath
-            if ($fileInfo.Length -lt 10240) {
-              throw "Compiled file $OutputName is unexpectedly small ($($fileInfo.Length) bytes)."
-            }
-
-            $fs = [System.IO.File]::OpenRead($outPath)
-            try {
-              $b0 = $fs.ReadByte()
-              $b1 = $fs.ReadByte()
-            } finally {
-              $fs.Dispose()
-            }
-            if ($b0 -ne 0x4D -or $b1 -ne 0x5A) {
-              throw "Compiled file $OutputName failed PE (MZ) header check."
-            }
-
-            $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            Write-Host "Built $OutputName ($($fileInfo.Length) bytes) SHA256=$hash"
-            return "$hash  $OutputName"
-          }
-
-          $commonRefs = @(
-            "System.dll",
-            "System.Core.dll",
-            "System.Drawing.dll",
-            "System.Windows.Forms.dll",
-            "System.DirectoryServices.dll",
-            "System.DirectoryServices.AccountManagement.dll"
+          $outPath = Join-Path $outDir "AccountLockoutHelper.exe"
+          $cscArgs = @(
+            "/nologo",
+            "/target:winexe",
+            "/platform:anycpu",
+            "/optimize+",
+            "/win32manifest:app.manifest",
+            "/out:$outPath",
+            "/r:System.dll",
+            "/r:System.Core.dll",
+            "/r:System.Drawing.dll",
+            "/r:System.Windows.Forms.dll",
+            "/r:System.DirectoryServices.dll",
+            "/r:System.DirectoryServices.AccountManagement.dll",
+            "Program-Code.cs"
           )
 
-          $checksumLines = @()
-          if ($env:EDITION -eq "both" -or $env:EDITION -eq "standard") {
-            $checksumLines += Build-And-Verify -SourceFile "Program-Code.cs" -OutputName "AccountLockoutHelper.exe" -References $commonRefs
-          }
-          if ($env:EDITION -eq "both" -or $env:EDITION -eq "multidomain") {
-            $multiRefs = $commonRefs + @("System.Security.dll")
-            $checksumLines += Build-And-Verify -SourceFile "Program-Code-MultiDomain.cs" -OutputName "AccountLockoutHelper-MultiDomain.exe" -References $multiRefs
+          Write-Host "Compiling Program-Code.cs -> AccountLockoutHelper.exe ..."
+          & $csc @cscArgs | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compilation failed for Program-Code.cs with exit code $LASTEXITCODE."
           }
 
+          $fileInfo = Get-Item -Path $outPath
+          if ($fileInfo.Length -lt 10240) {
+            throw "Compiled file AccountLockoutHelper.exe is unexpectedly small ($($fileInfo.Length) bytes)."
+          }
+
+          $fs = [System.IO.File]::OpenRead($outPath)
+          try {
+            $b0 = $fs.ReadByte()
+            $b1 = $fs.ReadByte()
+          } finally {
+            $fs.Dispose()
+          }
+          if ($b0 -ne 0x4D -or $b1 -ne 0x5A) {
+            throw "Compiled file AccountLockoutHelper.exe failed PE (MZ) header check."
+          }
+
+          $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Built AccountLockoutHelper.exe ($($fileInfo.Length) bytes) SHA256=$hash"
+
           $sumFile = Join-Path $outDir "SHA256SUMS.txt"
-          [System.IO.File]::WriteAllLines($sumFile, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllLines($sumFile, @("$hash  AccountLockoutHelper.exe"), (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "Generated SHA256SUMS.txt:"
           Get-Content $sumFile
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AccountLockoutHelper-${{ steps.meta.outputs.tag }}-${{ github.event.inputs.edition }}
+          name: AccountLockoutHelper-${{ steps.meta.outputs.tag }}
           path: release-out/*
           retention-days: 30
 
@@ -169,17 +135,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
-          EDITION: ${{ github.event.inputs.edition }}
           MAKE_LATEST: ${{ github.event.inputs.make_latest }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           $outDir = Join-Path $PWD "release-out"
-          $builtFiles = @(Get-ChildItem -Path $outDir -Filter "*.exe" | ForEach-Object { $_.FullName })
-          if ($builtFiles.Count -eq 0) {
-            throw "No compiled .exe files found in release-out."
-          }
-
+          $exePath = Join-Path $outDir "AccountLockoutHelper.exe"
           $sumPath = Join-Path $outDir "SHA256SUMS.txt"
+
           $releaseExists = $false
           & gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
@@ -187,31 +149,8 @@ jobs:
           }
 
           if ($releaseExists) {
-            Write-Host "Release $env:TAG already exists. Merging checksums and uploading updated assets..."
-            $mergedMap = @{}
-
-            # Preserve existing checksums for editions not rebuilt in this run
-            $tempExisting = Join-Path $env:RUNNER_TEMP "existing-SHA256SUMS.txt"
-            & gh release download $env:TAG --pattern "SHA256SUMS.txt" --output $tempExisting --clobber *> $null
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $tempExisting)) {
-              foreach ($line in Get-Content $tempExisting) {
-                if ($line -match '^([A-Fa-f0-9]{64})\s+(.+)$') {
-                  $mergedMap[$Matches[2].Trim()] = "$($Matches[1].ToLowerInvariant())  $($Matches[2].Trim())"
-                }
-              }
-            }
-
-            foreach ($line in Get-Content $sumPath) {
-              if ($line -match '^([A-Fa-f0-9]{64})\s+(.+)$') {
-                $mergedMap[$Matches[2].Trim()] = "$($Matches[1].ToLowerInvariant())  $($Matches[2].Trim())"
-              }
-            }
-
-            $mergedLines = $mergedMap.Keys | Sort-Object | ForEach-Object { $mergedMap[$_] }
-            [System.IO.File]::WriteAllLines($sumPath, $mergedLines, (New-Object System.Text.UTF8Encoding($false)))
-
-            $uploadFiles = $builtFiles + @($sumPath)
-            & gh release upload $env:TAG @uploadFiles --clobber
+            Write-Host "Release $env:TAG already exists. Uploading updated assets..."
+            & gh release upload $env:TAG $exePath $sumPath --clobber
             if ($LASTEXITCODE -ne 0) {
               throw "Failed to upload assets to existing release $env:TAG."
             }
@@ -237,8 +176,8 @@ jobs:
 
             $latestFlag = if ($env:MAKE_LATEST -eq "true") { "--latest" } else { "--latest=false" }
             $createArgs = @(
-              "release", "create", $env:TAG
-            ) + $builtFiles + @($sumPath) + @(
+              "release", "create", $env:TAG,
+              $exePath, $sumPath,
               "--title", "Account Lockout Helper $env:TAG",
               "--target", $env:COMMIT_SHA,
               $latestFlag
@@ -257,4 +196,4 @@ jobs:
             }
           }
 
-          Write-Host "Done! Download compiled binaries from the GitHub Releases page for tag $env:TAG."
+          Write-Host "Done! Download AccountLockoutHelper.exe from the GitHub Releases page for tag $env:TAG."

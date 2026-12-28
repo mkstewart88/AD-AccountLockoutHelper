@@ -2,48 +2,42 @@
 DOMAIN LOCKOUT HELPER (v1.3.0) - QUICK START
 ======================================================================
 
-WHICH EDITION SHOULD I USE?
+OVERVIEW
 ----------------------------------------------------------------------
-1. DOMAIN-JOINED ZERO-EDR EDITION (Recommended Default)
-   * Files: Program-Code.cs + app.manifest + Build-Executable.cmd -> AccountLockoutHelper.exe
-   * Strictly for domain-joined PCs/servers using Integrated Windows Auth only
-     (no multi-domain profiles, no Switch Domain button, no saved credentials).
-   * Zero P/Invoke, zero SecureString, zero DPAPI/PBKDF2 vaults, zero
-     System.Security.dll, and zero on-host csc.exe updater.
-
-2. MULTI-DOMAIN & CREDENTIAL-VAULT EDITION (Saved Multi-Domain Profiles)
-   * Files: Program-Code-MultiDomain.cs + app.manifest + Build-MultiDomain.cmd -> AccountLockoutHelper-MultiDomain.exe
-   * Adds saved Windows ProtectedData vaults (atomic writes), optional PBKDF2
-     Master Passphrase, sequential-first-DC 1-strike guard, and mpr.dll
-     WNetAddConnection2W (IPC$). (CreateProcessWithLogonW removed.)
-   * Note: Win32 network/vault APIs may trigger strict EDR heuristics.
+* Files: Program-Code.cs + app.manifest + Build-Executable.cmd -> AccountLockoutHelper.exe
+* Designed for domain-joined Windows PCs/servers using Integrated
+  Windows Authentication only (no saved credentials or profiles).
+* Pure managed .NET: zero P/Invoke, zero SecureString, zero
+  System.Security.dll, and zero on-host csc.exe self-compilation.
 
 ----------------------------------------------------------------------
 HOW TO BUILD & RUN:
 ----------------------------------------------------------------------
-STEP 1: BUILD
-   * Double-click "Build-Executable.cmd" (for Domain-Joined Zero-EDR Edition)
-   * OR double-click "Build-MultiDomain.cmd" (for Multi-Domain Edition)
-   Uses built-in Windows csc.exe (~2 seconds, zero downloads/RSAT).
+OPTION A: DOWNLOAD FROM GITHUB RELEASES (MANUAL ACTION)
+   * Nothing runs automatically on GitHub.
+   * Open Actions -> "Build & Publish Release (Manual)" -> "Run workflow".
+   * Download AccountLockoutHelper.exe from Releases when complete.
 
-STEP 2: RUN OR DISTRIBUTE
-   * Copy ONLY the compiled .exe anywhere you need it (Windows 10/11 or
-     Windows Server 2016-2025).
+OPTION B: BUILD LOCALLY ON WINDOWS
+   * Double-click "Build-Executable.cmd" (~2 seconds, built-in csc.exe,
+     zero downloads/RSAT).
+
+RUN OR DISTRIBUTE
+   * Copy ONLY AccountLockoutHelper.exe anywhere you need it
+     (Windows 10/11 or Windows Server 2016-2025).
    * Default scan window is 7 Days (switchable between 24h / 7d / 30d / 90d).
-   * Header Actions:
-     - Domain-Joined Edition: [v1.3.0] | [GitHub] | [Dark Mode] | [Refresh (F5)]
-     - Multi-Domain Edition adds: [Switch Domain / Auth], [Master Passphrase] & saved profiles
+   * Header Actions: [v1.3.0] | [GitHub] | [Dark Mode] | [Refresh (F5)]
 
 ----------------------------------------------------------------------
-FORENSIC CAPABILITIES (BOTH EDITIONS):
+FORENSIC CAPABILITIES:
 ----------------------------------------------------------------------
 1. Domain Lockout & Password Policy Auto-Discovery
 2. Deep User Security Attributes & FGPP/PSO Auto-Unlock Detection
 3. Smoking-Gun [CONFIRMED STALE CREDENTIALS] Correlation (72h pwdLastSet)
 4. Targeted Multi-DC Event Forensics (4740, 4771, 4625, 4776, 4767, 4724,
    and 4624 [24h cap]) with prioritized caps & code-driven recommendations
-5. Unified (Standard) / Dual-Box (Multi-Domain) Caller Computers & Client IPs
-   with Reverse DNS PTR & Hostname Deduplication
+5. Unified Caller Computers & Client IPs List Box with Reverse DNS PTR &
+   Hostname Deduplication
 6. AD Computer Inspection + ICMP Ping + DNS Resolution
 7. Remote Session Lookup (QUSER / QWINSTA / LSM EventLog), Logoff & Reboot
 8. One-Click Domain-Wide Account Unlock & Password Reset
